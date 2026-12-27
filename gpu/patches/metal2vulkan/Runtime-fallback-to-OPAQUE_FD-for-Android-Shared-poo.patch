@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Y700 Fork <y700@local>
 Date: Sun, 27 Dec 2026 23:00:00 +0800
-Subject: [PATCH] Runtime: fallback to OPAQUE_FD for Android Shared pool exports
+Subject: [PATCH] Runtime: fallback to OPAQUE_FD for Android Shared pool
+ exports
 
 Qualcomm Adreno 830 system drivers (e.g. V@800.72 on Snapdragon 8 Elite)
 expose VK_KHR_external_memory_fd (OPAQUE_FD) without exposing
@@ -22,13 +23,13 @@ verification. Advance RUNTIME_VERSION from 2718 to 2719.
 SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 Upstream-Status: Pending
 ---
- crates/metal2vulkan-runtime/src/export.rs | 115 +++++++++++++++++-----
- crates/metal2vulkan-runtime/src/memory.rs |  55 +++++++----
+ crates/metal2vulkan-runtime/src/export.rs | 120 +++++++++++++++++-----
+ crates/metal2vulkan-runtime/src/memory.rs |  39 ++++---
  crates/metal2vulkan/src/cache/mod.rs      |   2 +-
- 3 files changed, 127 insertions(+), 45 deletions(-)
+ 3 files changed, 117 insertions(+), 44 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
-index ef0005978c01920b30f5d1ef26d8659690def889..51a7e8f3c6d2b904a1f47c8e2b3d1e6f8a9c4b02 100644
+index ef0005978c01920b30f5d1ef26d8659690def889..5534456729391a5a5ee9cbd15c42385c9484433e 100644
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
 @@ -106,6 +106,12 @@ pub(crate) struct Exports {
@@ -44,8 +45,7 @@ index ef0005978c01920b30f5d1ef26d8659690def889..51a7e8f3c6d2b904a1f47c8e2b3d1e6f
      /// Opt-in gate flipped on by [`Device::enable_shared_dmabuf`] when a host actively uses the
      /// Shared pool over `dma-buf` descriptors (so hosts that disable the pool, e.g. `--no-pool`,
      /// keep the original non-exported Shared allocation behavior).
-@@ -179,34 +185,75 @@ impl Exports {
-         #[cfg(unix)]
+@@ -180,33 +186,74 @@ impl Exports {
          let fd = enabled(ash::khr::external_memory_fd::NAME)
              .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
          #[cfg(target_os = "android")]
@@ -65,8 +65,6 @@ index ef0005978c01920b30f5d1ef26d8659690def889..51a7e8f3c6d2b904a1f47c8e2b3d1e6f
 -                    unsafe { probe_shared_dmabuf(device, fds, &mem_props, shared_memory_type) }
 -                })
 -            } else {
--                None
--            }
 +        let (shared_dmabuf_memory_type, shared_export_handle, shared_export_dedicated) = {
 +            let try_handle = |handle: ExportHandle| -> Option<(u32, ExportHandle, bool)> {
 +                let offered_handle = ExportHandle::ALL
@@ -114,12 +112,12 @@ index ef0005978c01920b30f5d1ef26d8659690def889..51a7e8f3c6d2b904a1f47c8e2b3d1e6f
 +                        return Some((mt, handle, true));
 +                    }
 +                }
-+                None
+                 None
 +            };
 +            match try_handle(ExportHandle::DmaBuf).or_else(|| try_handle(ExportHandle::OpaqueFd)) {
 +                Some((mt, handle, dedicated)) => (Some(mt), Some(handle), dedicated),
 +                None => (None, None, false),
-+            }
+             }
          };
          #[cfg(not(target_os = "android"))]
 -        let shared_dmabuf_memory_type: Option<u32> = {
@@ -214,7 +212,7 @@ index ef0005978c01920b30f5d1ef26d8659690def889..51a7e8f3c6d2b904a1f47c8e2b3d1e6f
                  let mapped = unsafe {
                      libc::mmap(
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index c81803e220891ea00f95bb95ee4d84f0500c2254..8e4b9a72c5d103f7a2614e90c3b85f4120d7e319 100644
+index c81803e220891ea00f95bb95ee4d84f0500c2254..db37f4190bc2d7e10047ad609aae3e974fbeca22 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -4710,20 +4710,22 @@ fn make_allocation(
@@ -247,7 +245,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..8e4b9a72c5d103f7a2614e90c3b85f41
      let mut info = vk::BufferCreateInfo::default()
          .flags(create)
          .size(len)
-@@ -4743,16 +4745,26 @@ fn make_allocation(
+@@ -4744,16 +4746,26 @@ fn make_allocation(
      let mut flags = vk::MemoryAllocateFlagsInfo::default()
          .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | allocate);
      let mut export_flags = payload_flags();
@@ -277,7 +275,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..8e4b9a72c5d103f7a2614e90c3b85f41
          unsafe { allocate_spilling(core, class, bits, &allocate_info, len, site) }
      } else {
          let mut allocate_info = vk::MemoryAllocateInfo::default()
-@@ -4874,11 +4886,8 @@ fn make_allocation(
+@@ -4875,11 +4887,8 @@ fn make_allocation(
              }
          }
          #[cfg(unix)]
@@ -292,7 +290,7 @@ index c81803e220891ea00f95bb95ee4d84f0500c2254..8e4b9a72c5d103f7a2614e90c3b85f41
                  Err(error) => {
                      free_allocation(core, allocation);
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0043d530c4c9cce444d78f2e888492f77833940a..a7d9b4f12e30c68452a9f7013b8e4d6c9f1028ab 100644
+index 0043d530c4c9cce444d78f2e888492f77833940a..508f2f3a3d68cd3b18ab2af3106f7ebc58419999 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
@@ -304,5 +302,3 @@ index 0043d530c4c9cce444d78f2e888492f77833940a..a7d9b4f12e30c68452a9f7013b8e4d6c
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
--- 
-2.47.0
