@@ -516,11 +516,6 @@ public class MainActivity extends Activity {
         mac = device == Device.MAC;
         phone = device == Device.PHONE;
         ios = device.ios();
-        if (ios) {
-            WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS;
-            getWindow().setAttributes(lp);
-        }
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncGuestDisplay();
@@ -593,7 +588,9 @@ public class MainActivity extends Activity {
             root.addView(performance, overlayParams);
         }
         setContentView(root);
-        if (device.ios() && hasPip(this)) panel.onLayout(this::updatePip);
+        if (device.ios() && hasPip(this)) panel.onLayout(() -> {
+            if (wantsPip()) updatePip();
+        });
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (!tv && Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -1443,7 +1440,7 @@ public class MainActivity extends Activity {
             if (mac && macRoot != null && macControls != null) rebuildMacControls();
         }
         if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
-        if (panel != null && !mac && !watch) panel.syncRotationOnConfig(newConfig);
+        if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
     private void applyPanelBrightness() {

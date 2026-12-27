@@ -612,35 +612,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
-    /**
-     * Handles onConfigurationChanged rotation updates without committing a counter-rotated
-     * transform onto stale portrait/landscape surface bounds before onLayout/surfaceChanged
-     * delivers the swapped 90-degree dimensions (avoiding a sideways flash under seamless
-     * rotation while still applying 180-degree flips immediately).
-     */
-    void syncRotationOnConfig(android.content.res.Configuration newConfig) {
-        if (watch || mac) return;
-        int w, h;
-        boolean external;
-        synchronized (lock) {
-            external = externalHolder != null && externalWidth > 0 && externalHeight > 0;
-            w = external ? externalWidth : getWidth();
-            h = external ? externalHeight : getHeight();
-        }
-        if (w <= 0 || h <= 0) return;
-        boolean multiWindow = getContext() instanceof android.app.Activity
-                && ((android.app.Activity) getContext()).isInMultiWindowMode();
-        if (!external && !portraitLocked && !multiWindow && newConfig != null && w != h) {
-            boolean configLand = newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-            boolean configPort = newConfig.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT;
-            if ((configLand && w < h) || (configPort && w > h)) {
-                return;
-            }
-        }
-        layoutScreen(w, h);
-        draw();
-    }
-
     // Large displays can ignore the activity orientation request. Keep frames, touch
     // coordinates and sensor reports in the same orientation even in a wide window.
     void setPortraitLocked(boolean locked) {

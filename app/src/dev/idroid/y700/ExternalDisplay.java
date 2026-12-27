@@ -60,6 +60,10 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     private boolean started;
     private boolean enabled = true;
     private int lastActivityDisplayId;
+    private boolean hasNotified;
+    private boolean lastNotifiedAvailable;
+    private boolean lastNotifiedActive;
+    private String lastNotifiedLabel = "";
     private ExternalPresentation presentation;
     private int activeDisplayId = Display.INVALID_DISPLAY;
     private static volatile int launchDisplayId = Display.DEFAULT_DISPLAY;
@@ -123,6 +127,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     void start() {
         if (started) return;
         started = true;
+        hasNotified = false;
         if (displayManager != null) displayManager.registerDisplayListener(this, handler);
         sync();
     }
@@ -130,6 +135,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     void stop() {
         if (!started) return;
         started = false;
+        hasNotified = false;
         if (displayManager != null) displayManager.unregisterDisplayListener(this);
         dismissPresentation();
         notifyListener(false, false, "");
@@ -142,11 +148,12 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
 
     void onActivityDisplayChanged() {
         int id = activityDisplayId(activity);
-        if (id != lastActivityDisplayId) {
+        boolean moved = id != lastActivityDisplayId;
+        if (moved) {
             lastActivityDisplayId = id;
             enabled = (id == Display.DEFAULT_DISPLAY);
         }
-        if (started) sync();
+        if (started && (moved || presentation != null || lastNotifiedAvailable)) sync();
     }
 
     void refreshState() {
@@ -165,6 +172,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
 
     @Override
     public void onDisplayChanged(int displayId) {
+        if (displayId == lastActivityDisplayId && presentation == null && !lastNotifiedAvailable) return;
         sync();
     }
 
@@ -222,7 +230,16 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     }
 
     private void notifyListener(boolean available, boolean active, String label) {
-        host.onExternalDisplayChanged(available, active, label);
+        String text = label != null ? label : "";
+        if (hasNotified && available == lastNotifiedAvailable
+                && active == lastNotifiedActive && text.equals(lastNotifiedLabel)) {
+            return;
+        }
+        hasNotified = true;
+        lastNotifiedAvailable = available;
+        lastNotifiedActive = active;
+        lastNotifiedLabel = text;
+        host.onExternalDisplayChanged(available, active, text);
     }
 
     private static String formatLabel(Display d) {
