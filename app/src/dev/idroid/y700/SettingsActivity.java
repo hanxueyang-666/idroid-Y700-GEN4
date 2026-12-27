@@ -886,6 +886,10 @@ public final class SettingsActivity extends Activity {
             summaryRes = R.string.settings_pad_capture_keys_on;
         else if (titleRes == R.string.settings_video_hw_decode)
             summaryRes = R.string.settings_video_hw_decode_detail;
+        else if (titleRes == R.string.settings_mic_gain)
+            summaryRes = R.string.settings_mic_gain_detail;
+        else if (titleRes == R.string.settings_host_volume_only)
+            summaryRes = R.string.settings_host_volume_only_on;
         else if (titleRes == R.string.folder_title) summaryRes = R.string.folder_detail;
         else if (titleRes == R.string.share_install)
             summaryRes = Device.current(this) == Device.PAD
@@ -1317,6 +1321,12 @@ public final class SettingsActivity extends Activity {
                 }
                 indexSetting(R.string.mic_input,
                         "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_mic_gain,
+                        "microphone gain boost volume 麦克风 增益 音量 录音", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_host_volume_only,
+                        "volume double attenuation headphone bluetooth loudness 音量 耳机 蓝牙 偏小 衰减", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
             if (ios || current == Device.MAC) {
@@ -1989,6 +1999,32 @@ public final class SettingsActivity extends Activity {
                             micEnabled ? R.string.mic_enabled : R.string.mic_revoked), optedIn,
                     (button, checked) -> {
                         MicLink.toggle(this, checked);
+                        button.post(this::render);
+                    });
+            if (optedIn) {
+                int gainMode = MicLink.gainMode(this);
+                String[] gainLabels = {
+                        getString(R.string.settings_mic_gain_stock),
+                        getString(R.string.settings_mic_gain_half),
+                        getString(R.string.settings_mic_gain_unity),
+                        getString(R.string.settings_mic_gain_2x),
+                        getString(R.string.settings_mic_gain_4x),
+                };
+                row(g, getString(R.string.settings_mic_gain), gainLabels[gainMode], v -> {
+                    ui.choose(getString(R.string.settings_mic_gain), gainLabels, gainMode, which -> {
+                        if (which == gainMode) return;
+                        MicLink.setGainMode(this, which);
+                        render();
+                    });
+                });
+            }
+            boolean hostVol = MainActivity.hostVolumeOnly(this);
+            ui.switchRow(g, getString(R.string.settings_host_volume_only),
+                    getString(hostVol ? R.string.settings_host_volume_only_on
+                            : R.string.settings_host_volume_only_off), hostVol,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.HOST_VOLUME_ONLY, checked).apply();
+                        MainActivity.refreshHostVolumeMode();
                         button.post(this::render);
                     });
         }

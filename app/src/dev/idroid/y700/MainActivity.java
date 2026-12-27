@@ -853,6 +853,7 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
                 if (watch) { usage = 0; break; }  // the Digital Crown, below
+                if (ios && hostVolumeOnly(this)) return super.dispatchKeyEvent(e);
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKeys.handle(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP,
                             e.getAction() == KeyEvent.ACTION_DOWN, e.isCanceled(), !mac);
@@ -864,7 +865,10 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_MEDIA_PAUSE: usage = PanelLink.USAGE_PAUSE; break;
             case KeyEvent.KEYCODE_MEDIA_NEXT: usage = PanelLink.USAGE_NEXT; break;
             case KeyEvent.KEYCODE_MEDIA_PREVIOUS: usage = PanelLink.USAGE_PREVIOUS; break;
-            case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+                if (ios && hostVolumeOnly(this)) return super.dispatchKeyEvent(e);
+                usage = PanelLink.USAGE_MUTE;
+                break;
             default: return super.dispatchKeyEvent(e);
         }
         // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
@@ -1154,6 +1158,35 @@ public class MainActivity extends Activity {
     static final String PIP = "picture-in-picture";
     /** Opt-in: normal AudioTrack path so system audio effects (Dolby, spatial) apply. */
     static final String AUDIO_EFFECTS = "audio-effects";
+    /** Keep iOS/iPadOS internal output at full-scale 1.0 and let Android control real volume. */
+    static final String HOST_VOLUME_ONLY = "host-volume-only";
+
+    static boolean hostVolumeOnly(android.content.Context c) {
+        return c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(HOST_VOLUME_ONLY, true);
+    }
+
+    static void refreshHostVolumeMode() {
+        MainActivity a = visible == null ? null : visible.get();
+        if (a != null) a.runOnUiThread(a::syncHostVolumeMode);
+    }
+
+    private void syncHostVolumeMode() {
+        if (!ios || isFinishing() || isDestroyed()) return;
+        VolumeLink l = volume;
+        if (l == null) return;
+        if (hostVolumeOnly(this)) {
+            guestVolume = 1.0f;
+            sentVolume = 1.0f;
+            saveSentVolume(1.0f);
+            l.set(1.0f);
+        } else {
+            float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+            guestVolume = v;
+            sentVolume = v;
+            saveSentVolume(v);
+            l.set(v);
+        }
+    }
     private boolean resumed;
     private boolean phone;
     private boolean ios;
@@ -1769,7 +1802,8 @@ public class MainActivity extends Activity {
             boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
             // Not before the answer to whose volume is newer: until then the phone's step is
             // not the one iOS is to get.
-            if (linkDecided && volumeAtHide < 0 && !landing
+            if ((!ios || !hostVolumeOnly(MainActivity.this))
+                    && linkDecided && volumeAtHide < 0 && !landing
                     && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
                 sentVolume = v;
                 saveSentVolume(v);
@@ -1841,6 +1875,17 @@ public class MainActivity extends Activity {
      */
     private void decideReturn() {
         muteReplay = false;  // per connection: a flag left from the last one is not this one's
+        if (ios && hostVolumeOnly(this)) {
+            volumeAtHide = -1;
+            muteReplay = true;
+            guestVolume = 1.0f;
+            sentVolume = 1.0f;
+            saveSentVolume(1.0f);
+            VolumeLink l = volume;
+            if (l != null) l.set(1.0f);
+            linkDecided = true;
+            return;
+        }
         int step = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
         int atHide = volumeAtHide;
         volumeAtHide = -1;  // the question is answered once, for this link
@@ -1875,6 +1920,21 @@ public class MainActivity extends Activity {
      * iOS HUD shows (the keys are iOS's, and its HUD is the one that appears).
      */
     private void onGuestVolume(float v, boolean replay) {
+        if (ios && hostVolumeOnly(this)) {
+            if (replay && muteReplay) {
+                muteReplay = false;
+                return;
+            }
+            muteReplay = false;
+            guestVolume = v;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (v < 0.98f && now - guestAt >= 1000) {
+                guestAt = now;
+                VolumeLink l = volume;
+                if (l != null) l.set(1.0f);
+            }
+            return;
+        }
         if (replay) {
             if (muteReplay) {
                 muteReplay = false;  // the level from before the answer: the phone's is newer
@@ -1892,7 +1952,7 @@ public class MainActivity extends Activity {
 
     /** Apply a guest volume change to Android's current media stream. */
     private void applyGuestVolume() {
-        if (!linkDecided) return;  // nothing is to be applied before this link's answer
+        if (!linkDecided || (ios && hostVolumeOnly(this))) return;  // nothing is to be applied before this link's answer
         float v = guestVolume;
         if (v < 0) return;
         int step = Math.round(v * maxVolume);

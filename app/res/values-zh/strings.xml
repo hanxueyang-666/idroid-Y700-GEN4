@@ -478,4 +478,14 @@
     <string name="settings_device_model_invalid">格式应为 iPadX,Y 或 iPhoneX,Y（如 iPad14,3）</string>
     <string name="settings_device_model_failed">保存伪装机型失败：%1$s</string>
     <string name="settings_device_model_saved">伪装机型已保存，重启 %1$s 后生效。</string>
+    <string name="settings_mic_gain">麦克风增益</string>
+    <string name="settings_mic_gain_detail">调节传给 iPadOS/iOS 的麦克风输入电平（立即生效，无需重启）。</string>
+    <string name="settings_mic_gain_stock">0.125×（−18 dB · 原版 iPhone 衰减）</string>
+    <string name="settings_mic_gain_half">0.5×（−6 dB · 轻度衰减）</string>
+    <string name="settings_mic_gain_unity">1×（标准直出 · 推荐）</string>
+    <string name="settings_mic_gain_2x">2×（+6 dB 人声增强）</string>
+    <string name="settings_mic_gain_4x">4×（+12 dB 强力增强）</string>
+    <string name="settings_host_volume_only">消除双重音量衰减（单级音量）</string>
+    <string name="settings_host_volume_only_on">已开启 · 固定系统内部满电平输出，仅由 Android 控制真实音量（解决蓝牙耳机音量偏小）。</string>
+    <string name="settings_host_volume_only_off">已关闭 · 音量键与 iOS 双向同步（中低音量时耳机可能出现双重衰减）。</string>
 </resources>
