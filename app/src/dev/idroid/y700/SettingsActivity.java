@@ -873,6 +873,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
+        else if (titleRes == R.string.settings_device_model) summaryRes = R.string.settings_device_model_detail;
         else if (titleRes == R.string.settings_packages) summaryRes = R.string.settings_packages_detail;
         else if (titleRes == R.string.settings_tweaks) summaryRes = R.string.settings_tweaks_detail;
         else if (titleRes == R.string.settings_mac_keyboard_button)
@@ -940,6 +941,11 @@ public final class SettingsActivity extends Activity {
         if (phone && current.installed(this)) {
             indexSetting(R.string.safe_start,
                     "safe boot launch crash 安全启动 启动失败 崩溃", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+        }
+        if (ios) {
+            indexSetting(R.string.settings_device_model,
+                    "device model spoof ipad pro promotion 120hz 机型 伪装 高刷 120帧 帧率", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
         }
         indexSetting(R.string.settings_serial,
@@ -1500,6 +1506,13 @@ public final class SettingsActivity extends Activity {
                     });
         }
         g = group(getString(R.string.settings_advanced));
+        if (current.ios()) {
+            String customModel = Kernel.deviceModel(this);
+            String modelDetail = customModel != null
+                    ? deviceModelLabel(current, customModel)
+                    : getString(R.string.settings_device_model_default, current.model);
+            row(g, getString(R.string.settings_device_model), modelDetail, v -> chooseDeviceModel());
+        }
         String customSerial = Kernel.serial(this);
         String serialDetail = customSerial != null
                 ? customSerial
@@ -2491,6 +2504,137 @@ public final class SettingsActivity extends Activity {
             });
         });
         dialog.show();
+    }
+
+    private String deviceModelLabel(Device current, String model) {
+        if (model == null || model.isEmpty() || current.model.equals(model)) {
+            return getString(R.string.settings_device_model_default, current.model);
+        }
+        if ("iPad14,3".equals(model)) return "iPad Pro 11\" (M2 · 120 Hz) · iPad14,3";
+        if ("iPad14,5".equals(model)) return "iPad Pro 12.9\" (M2 · 120 Hz) · iPad14,5";
+        if ("iPad16,3".equals(model)) return "iPad Pro 11\" (M4 · 120 Hz) · iPad16,3";
+        if ("iPad16,5".equals(model)) return "iPad Pro 13\" (M4 · 120 Hz) · iPad16,5";
+        if ("iPad13,4".equals(model)) return "iPad Pro 11\" (M1 · 120 Hz) · iPad13,4";
+        if ("iPhone15,2".equals(model)) return "iPhone 14 Pro (120 Hz) · iPhone15,2";
+        if ("iPhone16,1".equals(model)) return "iPhone 15 Pro (120 Hz) · iPhone16,1";
+        if ("iPhone17,1".equals(model)) return "iPhone 16 Pro (120 Hz) · iPhone17,1";
+        return model;
+    }
+
+    private void chooseDeviceModel() {
+        Device current = Device.current(this);
+        if (!current.ios()) return;
+        String saved = Kernel.deviceModel(this);
+        String[] values = current == Device.PAD
+                ? new String[] {"", "iPad14,3", "iPad14,5", "iPad16,3", "iPad16,5", "iPad13,4", null}
+                : new String[] {"", "iPhone15,2", "iPhone16,1", "iPhone17,1", null};
+        String[] labels = new String[values.length];
+        int selected = values.length - 1;
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] == null) {
+                labels[i] = getString(R.string.settings_device_model_custom);
+            } else {
+                labels[i] = deviceModelLabel(current, values[i]);
+                if ((saved == null && values[i].isEmpty()) || (saved != null && saved.equals(values[i]))) {
+                    selected = i;
+                }
+            }
+        }
+        ui.choose(getString(R.string.settings_device_model), labels, selected, which -> {
+            if (values[which] == null) {
+                editCustomDeviceModel();
+            } else {
+                applyDeviceModel(values[which]);
+            }
+        });
+    }
+
+    private void editCustomDeviceModel() {
+        Device current = Device.current(this);
+        String saved = Kernel.deviceModel(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        TextView helper = new TextView(this);
+        helper.setText(getString(R.string.settings_device_model_custom_hint,
+                current == Device.PAD ? "iPad14,3" : "iPhone16,1"));
+        helper.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        helper.setTextColor(GREY);
+        helper.setGravity(Gravity.CENTER);
+        helper.setLineSpacing(dp(2), 1.15f);
+        content.addView(helper, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        android.widget.EditText edit = new android.widget.EditText(this);
+        edit.setSingleLine(true);
+        edit.setTypeface(Typeface.MONOSPACE);
+        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        edit.setGravity(Gravity.CENTER_VERTICAL);
+        edit.setTextColor(WHITE);
+        edit.setHintTextColor(GREY);
+        edit.setHint(current == Device.PAD ? "iPad14,3" : "iPhone16,1");
+        final int accent = ui.accent;
+        final GradientDrawable fieldBg = new GradientDrawable();
+        fieldBg.setColor(ThemePrefs.inputFill(this));
+        fieldBg.setCornerRadius(dp(8));
+        fieldBg.setStroke(Math.max(1, dp(1)), ui.line);
+        edit.setBackground(fieldBg);
+        edit.setOnFocusChangeListener((v, focused) -> fieldBg.setStroke(
+                Math.max(1, dp(1)), focused ? accent : ui.line));
+        edit.setPadding(dp(14), dp(8), dp(14), dp(8));
+        edit.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        edit.setFilters(new android.text.InputFilter[] {
+                new android.text.InputFilter.LengthFilter(24)
+        });
+        if (saved != null) {
+            edit.setText(saved);
+            edit.setSelection(saved.length());
+        }
+        edit.setMinimumHeight(dp(50));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = dp(16);
+        content.addView(edit, elp);
+
+        Dialogs.Modal dialog = Dialogs.builder(this)
+                .setTitle(R.string.settings_device_model)
+                .setView(content)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String raw = edit.getText().toString().trim();
+                    if (!raw.isEmpty() && !Kernel.isValidDeviceModel(raw)) {
+                        edit.setError(getString(R.string.settings_device_model_invalid));
+                        return;
+                    }
+                    dialog.dismiss();
+                    applyDeviceModel(raw);
+                }));
+        dialog.show();
+    }
+
+    private void applyDeviceModel(String raw) {
+        String system = Device.current(this).system;
+        String before = Kernel.effectiveDeviceModel(this);
+        try {
+            Kernel.setDeviceModel(this, raw);
+        } catch (IOException | IllegalArgumentException e) {
+            android.widget.Toast.makeText(this,
+                    getString(R.string.settings_device_model_failed, String.valueOf(e.getMessage())),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        String after = Kernel.effectiveDeviceModel(this);
+        render();
+        if (before.equals(after)) return;
+        if (Kernel.hasFirmware(this) && !DownloadService.running() && !Installer.busy()) {
+            offerSerialRestart(system);
+        } else {
+            android.widget.Toast.makeText(this, getString(R.string.settings_device_model_saved, system),
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     private void offerSerialRestart(String system) {

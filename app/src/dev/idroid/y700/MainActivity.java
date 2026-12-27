@@ -516,6 +516,11 @@ public class MainActivity extends Activity {
         mac = device == Device.MAC;
         phone = device == Device.PHONE;
         ios = device.ios();
+        if (ios) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS;
+            getWindow().setAttributes(lp);
+        }
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncGuestDisplay();
@@ -1405,7 +1410,7 @@ public class MainActivity extends Activity {
             if (mac && macRoot != null && macControls != null) rebuildMacControls();
         }
         if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
-        if (panel != null && !mac && !watch) panel.syncRotation();
+        if (panel != null && !mac && !watch) panel.syncRotationOnConfig(newConfig);
     }
 
     private void applyPanelBrightness() {

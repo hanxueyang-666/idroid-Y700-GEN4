@@ -365,6 +365,11 @@ final class Kernel {
             cmd.add("--serial");
             cmd.add(customSerial);
         }
+        String customDeviceModel = safe ? null : deviceModel(c);
+        if (device.ios() && customDeviceModel != null && !extra.contains("--device-model")) {
+            cmd.add("--device-model");
+            cmd.add(customDeviceModel);
+        }
         String repairKey = IconCache.REBUILD + device.model;
         boolean repair = IconCache.eligible(device.ios(), program, gpu, extra)
                 && panelPrefs.getBoolean(repairKey, false);
@@ -1187,6 +1192,49 @@ final class Kernel {
 
     private static File appliedSerialFile(File home) {
         return new File(home, "serial.applied");
+    }
+
+    private static File deviceModelFile(Context c) {
+        return new File(home(c), "device-model");
+    }
+
+    /** Matches kernel/identity.cpp configure_device_model: (iPhone|iPad|iPod)<1..99>,<1..99>. */
+    static boolean isValidDeviceModel(String value) {
+        if (value == null) return false;
+        return value.matches("(iPhone|iPad|iPod)([1-9][0-9]?),([1-9][0-9]?)");
+    }
+
+    /** User-selected --device-model override for the current iOS/iPadOS system, or null for stock. */
+    static String deviceModel(Context c) {
+        if (!Device.current(c).ios()) return null;
+        java.util.List<String> saved = lines(deviceModelFile(c));
+        if (saved.isEmpty()) return null;
+        String m = saved.get(0).trim();
+        return isValidDeviceModel(m) ? m : null;
+    }
+
+    /** The hardware model identifier the guest OS will see on the next boot. */
+    static String effectiveDeviceModel(Context c) {
+        String m = deviceModel(c);
+        return m != null ? m : Device.current(c).model;
+    }
+
+    /**
+     * Saves (or resets, when blank or equal to the firmware's stock model) the --device-model
+     * override and clears MobileGestalt's on-disk cache so apps pick up the new model on reboot.
+     */
+    static void setDeviceModel(Context c, String value) throws IOException {
+        String trimmed = value == null ? "" : value.trim();
+        Device d = Device.current(c);
+        File home = home(c);
+        File f = new File(home, "device-model");
+        if (trimmed.isEmpty() || d.model.equals(trimmed)) {
+            if (f.exists() && !f.delete()) throw new IOException("cannot remove " + f.getName());
+        } else {
+            if (!isValidDeviceModel(trimmed)) throw new IllegalArgumentException("invalid device model");
+            writeLineAtomic(f, trimmed);
+        }
+        clearMobileGestaltCache(new File(home, "root"));
     }
 
     /** The user-configured serial number for the current device, or null if using the default. */

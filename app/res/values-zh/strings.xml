@@ -470,4 +470,12 @@
     <string name="settings_mac_orientation">显示方向</string>
     <string name="settings_mac_orientation_landscape">横屏</string>
     <string name="settings_mac_orientation_portrait">竖屏</string>
+    <string name="settings_device_model">伪装机型</string>
+    <string name="settings_device_model_detail">覆盖上报给 App 的 Apple 机型标识（如切换为 iPad Pro 解锁游戏 120 帧高刷白名单），重启系统后生效。</string>
+    <string name="settings_device_model_default">默认（%1$s）</string>
+    <string name="settings_device_model_custom">自定义机型标识…</string>
+    <string name="settings_device_model_custom_hint">输入 Apple 机型标识（如 %1$s），留空则恢复默认。</string>
+    <string name="settings_device_model_invalid">格式应为 iPadX,Y 或 iPhoneX,Y（如 iPad14,3）</string>
+    <string name="settings_device_model_failed">保存伪装机型失败：%1$s</string>
+    <string name="settings_device_model_saved">伪装机型已保存，重启 %1$s 后生效。</string>
 </resources>

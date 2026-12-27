@@ -472,4 +472,12 @@
     <string name="settings_priv_status_shizuku_root">Active (Shizuku Root)</string>
     <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB)</string>
     <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
+    <string name="settings_device_model">Device model</string>
+    <string name="settings_device_model_detail">Override the reported Apple model identifier (e.g. iPad Pro for 120 Hz game profiles). Takes effect on next boot.</string>
+    <string name="settings_device_model_default">Default (%1$s)</string>
+    <string name="settings_device_model_custom">Custom identifier…</string>
+    <string name="settings_device_model_custom_hint">Enter an Apple model identifier such as %1$s, or leave blank for default.</string>
+    <string name="settings_device_model_invalid">Use iPadX,Y or iPhoneX,Y (e.g. iPad14,3)</string>
+    <string name="settings_device_model_failed">Could not save device model: %1$s</string>
+    <string name="settings_device_model_saved">Device model saved. Restart %1$s to apply.</string>
 </resources>
