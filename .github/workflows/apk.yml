@@ -26,6 +26,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   RVG_COMMITTED_METALLIBS: 1
@@ -58,11 +59,57 @@ jobs:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
+      - uses: actions/cache@v6
+        id: upstream-assets
+        if: ${{ !inputs.upstream_apk_url }}
+        with:
+          path: |
+            build/camera
+            build/guest-airplay
+            build/guest-audio
+            build/guest-audio-mac
+            build/guest-gamepad
+            build/guest-installer
+            build/guest-dns
+            build/guest-location
+            build/guest-cellular
+            build/guest-stopwatch
+            build/gpu/bundle
+            build/gpu/bundle-watch
+            build/gpu/bundle-mac
+            build/gpu/driver
+          key: upstream-assets-y700-fb7fa163-v1
+
       - name: Unpack Apple-SDK guest assets and prebuilt Vulkan drivers from upstream APK
+        if: steps.upstream-assets.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p work/upstream
-          curl -fSL --retry 3 --retry-delay 5 -o work/upstream/upstream.apk "$UPSTREAM_APK_URL"
+          has_legacy_daemons() {
+            unzip -Z1 "$1" 2>/dev/null | grep -qx 'assets/daemons/idroid-installd' &&
+              unzip -Z1 "$1" 2>/dev/null | grep -qx 'assets/cellular/idroid-cellular'
+          }
+          curl -fSL --retry 3 --retry-delay 5 -o work/upstream/upstream.apk "$UPSTREAM_APK_URL" || rm -f work/upstream/upstream.apk
+          if [ ! -f work/upstream/upstream.apk ] || ! has_legacy_daemons work/upstream/upstream.apk; then
+            echo "::notice::Upstream rolling beta APK changed guest daemon layout; seeding pre-unification assets from latest Y700-Panel CI artifact"
+            rm -f work/upstream/upstream.apk
+            ARTIFACT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=30" \
+              --jq '[.artifacts[] | select(.expired == false and (.name | startswith("Y700-Panel-")))] | sort_by(.created_at) | reverse | .[0].id // empty')"
+            if [ -z "$ARTIFACT_ID" ]; then
+              echo "::error::No usable upstream APK or previous Y700-Panel artifact found"
+              exit 1
+            fi
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip" > work/upstream/artifact.zip
+            unzip -q work/upstream/artifact.zip -d work/upstream/art
+            APK_FOUND="$(find work/upstream/art -maxdepth 2 -name '*.apk' | head -n 1)"
+            if [ -z "$APK_FOUND" ] || ! has_legacy_daemons "$APK_FOUND"; then
+              echo "::error::Previous Y700-Panel artifact missing expected guest daemon assets"
+              exit 1
+            fi
+            mv "$APK_FOUND" work/upstream/upstream.apk
+          fi
           unzip -q work/upstream/upstream.apk -d work/upstream/unpacked
           U=work/upstream/unpacked
 
