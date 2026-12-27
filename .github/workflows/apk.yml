@@ -234,7 +234,7 @@ jobs:
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 
       - name: fwprep Go tests
-        run: (cd tools/fwprep && go test ./...)
+        run: (cd tools/fwprep && ./with-apfs.sh test ./...)
 
       - name: Android HID tests
         run: |
