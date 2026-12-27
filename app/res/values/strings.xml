@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="app_name">Y700 Panel</string>
+    <string name="about_fork_note">Unofficial Legion Y700 Gen 4 custom build (package dev.idroid.y700), forked from tiann/iDroid under GPL-3.0-or-later. Automatic upstream updates are disabled; rebuild via GitHub Actions to update.</string>
     <!-- The panel, while iOS is not on it yet. -->
     <string name="status_first_boot">Starting iOS for the first time</string>
     <string name="status_first_boot_detail">This takes about a minute. Later starts are faster.</string>
@@ -96,7 +98,7 @@
     <string name="battery_skip_confirm">Continue anyway</string>
     <string name="battery_dont_ask">Don\'t remind me</string>
     <string name="battery_settings_banner_detail">Tap to turn off battery optimization to avoid stuttering, slow resumes, or unexpected iOS restarts.</string>
-    <string name="vendor_hint">On some phones (Xiaomi, Huawei, OPPO, vivo…) also allow iDroid to auto-start and to run in the background in the system\'s app settings.</string>
+    <string name="vendor_hint">On some devices (Lenovo/ZUXOS, Xiaomi, Huawei, OPPO, vivo…) also allow this app to auto-start and run in the background in the system\'s app settings.</string>
 
     <string name="firmware_title">iOS firmware</string>
     <string name="firmware_body">%5$s %1$s (%2$s) for %3$s, from Apple\'s servers: %4$s to download, only the parts iDroid uses.</string>
@@ -329,11 +331,32 @@
     <string name="settings_mac_orientation_portrait">Portrait</string>
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
-    <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
+    <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes (up to 165 Hz)</string>
+    <string name="settings_refresh_144">144 Hz</string>
+    <string name="settings_refresh_144_detail">144 Hz: ultra-smooth motion on 144/165 Hz displays</string>
+    <string name="settings_refresh_120">120 Hz</string>
+    <string name="settings_refresh_120_detail">120 Hz: ProMotion-class smoothness with balanced power</string>
+    <string name="settings_refresh_90">90 Hz</string>
+    <string name="settings_refresh_90_detail">90 Hz: smoother than 60 Hz with lower power draw</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>
     <string name="settings_refresh_30_detail">30 Hz: the least work for a slow processor</string>
+    <string name="pad_display">iPad display resolution</string>
+    <string name="pad_display_fit">Full-screen 16:10 (Recommended)</string>
+    <string name="pad_display_fit_detail">Matches the tablet aspect ratio with zero black bars and optimal GPU memory use</string>
+    <string name="pad_display_native">Native 3K (1:1)</string>
+    <string name="pad_display_native_detail">Native tablet pixel resolution for maximum workspace</string>
+    <string name="pad_display_stock">iPad mini 6 Stock (1488×2266)</string>
+    <string name="pad_display_stock_detail">Original iPad mini 6 resolution (744×1133 pt @2x)</string>
+    <string name="settings_pad_capture_keys">Send all keys to iPadOS</string>
+    <string name="settings_pad_capture_keys_on">While in front, a physical keyboard belongs to iPadOS alone: Command, Ctrl, Alt and system shortcuts (Cmd-Tab, Cmd-Space…) reach iPadOS instead of Android.</string>
+    <string name="settings_pad_capture_keys_off">Off: Android sees the keyboard first and keeps its system shortcuts. Turn on to send Command, Alt-Tab and Ctrl-Space to iPadOS via Shizuku or Root.</string>
+    <string name="pad_external_display">External display (USB-C DP)</string>
+    <string name="pad_external_display_active">Projecting to %1$s · tap to return to tablet screen</string>
+    <string name="pad_external_display_ready">Connected: %1$s · tap to project iPadOS</string>
+    <string name="settings_video_hw_decode">Hardware video decode (H.264 / HEVC)</string>
+    <string name="settings_video_hw_decode_detail">Offload 1080p/4K H.264 and HEVC video decoding to Android MediaCodec hardware</string>
     <string name="settings_gpu_driver">GPU Driver</string>
     <string name="settings_gpu_driver_auto">Auto</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>

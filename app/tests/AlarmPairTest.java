@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.panel;
+package dev.idroid.y700;
 
-import dev.idroid.panel.AlarmPair.Change;
-import dev.idroid.panel.AlarmPair.Row;
+import dev.idroid.y700.AlarmPair.Change;
+import dev.idroid.y700.AlarmPair.Row;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;

@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Y700 Fork <y700@local>
+Date: Sun, 27 Dec 2026 23:00:00 +0800
+Subject: [PATCH] Runtime: fallback to OPAQUE_FD for Android Shared pool exports
+
+Qualcomm Adreno 830 system drivers (e.g. V@800.72 on Snapdragon 8 Elite)
+expose VK_KHR_external_memory_fd (OPAQUE_FD) without exposing
+VK_EXT_external_memory_dma_buf (DMA_BUF_EXT) or VK_EXT_external_memory_host.
+As a result, Exports::new() skipped probe_shared_dmabuf() and left the
+guest Shared pool disabled even though Qualcomm's OPAQUE_FD wraps a
+CPU-mappable ION/DMA-BUF fd backed by a HOST_VISIBLE | HOST_COHERENT |
+HOST_CACHED | DEVICE_LOCAL memory type.
+
+Extend Exports on Android to probe ExportHandle::DmaBuf first (preserving
+existing Turnip/PanVK behavior) and fall back to ExportHandle::OpaqueFd
+when DMA_BUF_EXT is unavailable or fails the probe. Support chaining
+VkMemoryDedicatedAllocateInfo for a single-buffer Shared pool allocation
+when DEDICATED_ONLY is reported or required, gated behind the same
+startup vkMapMemory + mmap(MAP_SHARED) bidirectional atomic coherence
+verification. Advance RUNTIME_VERSION from 2718 to 2719.
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+Upstream-Status: Pending
+---
+ crates/metal2vulkan-runtime/src/export.rs | 115 +++++++++++++++++-----
+ crates/metal2vulkan-runtime/src/memory.rs |  55 +++++++----
+ crates/metal2vulkan/src/cache/mod.rs      |   2 +-
+ 3 files changed, 127 insertions(+), 45 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index ef0005978c01920b30f5d1ef26d8659690def889..51a7e8f3c6d2b904a1f47c8e2b3d1e6f8a9c4b02 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -106,6 +106,12 @@ pub(crate) struct Exports {
+     /// `HOST_CACHED` and `DEVICE_LOCAL`) so `gpu-host` / `ikernel` can map Shared pool blocks
+     /// directly into guest processes without CPU copy-in / merge-back.
+     shared_dmabuf_memory_type: Option<u32>,
++    /// Handle type (`DMA_BUF_EXT` preferred, falling back to `OPAQUE_FD` on Android drivers
++    /// such as Qualcomm Adreno that expose `VK_KHR_external_memory_fd` without
++    /// `VK_EXT_external_memory_dma_buf`) and whether `VkMemoryDedicatedAllocateInfo` is
++    /// required for that handle type.
++    shared_export_handle: Option<ExportHandle>,
++    shared_export_dedicated: bool,
+     /// Opt-in gate flipped on by [`Device::enable_shared_dmabuf`] when a host actively uses the
+     /// Shared pool over `dma-buf` descriptors (so hosts that disable the pool, e.g. `--no-pool`,
+     /// keep the original non-exported Shared allocation behavior).
+@@ -179,34 +185,75 @@ impl Exports {
+         #[cfg(unix)]
+         let fd = enabled(ash::khr::external_memory_fd::NAME)
+             .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
+         #[cfg(target_os = "android")]
+-        let shared_dmabuf_memory_type = {
+-            let feats = if offered[1] {
+-                dmabuf_features(ExportHandle::DmaBuf)
+-            } else {
+-                vk::ExternalMemoryFeatureFlags::empty()
+-            };
+-            let non_dedicated = feats.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+-                && !feats.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
+-            if non_dedicated && shared_coherent {
+-                fd.as_ref().and_then(|fds| {
+-                    // SAFETY: live instance/physical/device.
+-                    let mem_props =
+-                        unsafe { instance.get_physical_device_memory_properties(physical) };
+-                    unsafe { probe_shared_dmabuf(device, fds, &mem_props, shared_memory_type) }
+-                })
+-            } else {
+-                None
+-            }
++        let (shared_dmabuf_memory_type, shared_export_handle, shared_export_dedicated) = {
++            let try_handle = |handle: ExportHandle| -> Option<(u32, ExportHandle, bool)> {
++                let offered_handle = ExportHandle::ALL
++                    .iter()
++                    .position(|&h| h == handle)
++                    .is_some_and(|i| offered[i]);
++                if !offered_handle || !shared_coherent {
++                    return None;
++                }
++                let feats = dmabuf_features(handle);
++                if !feats.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
++                    return None;
++                }
++                let fds = fd.as_ref()?;
++                // SAFETY: live instance/physical/device.
++                let mem_props =
++                    unsafe { instance.get_physical_device_memory_properties(physical) };
++                let dedicated_only =
++                    feats.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
++                if !dedicated_only {
++                    if let Some(mt) = unsafe {
++                        probe_shared_dmabuf(
++                            device,
++                            fds,
++                            &mem_props,
++                            shared_memory_type,
++                            handle,
++                            false,
++                        )
++                    } {
++                        return Some((mt, handle, false));
++                    }
++                }
++                if dedicated_only || handle == ExportHandle::OpaqueFd {
++                    if let Some(mt) = unsafe {
++                        probe_shared_dmabuf(
++                            device,
++                            fds,
++                            &mem_props,
++                            shared_memory_type,
++                            handle,
++                            true,
++                        )
++                    } {
++                        return Some((mt, handle, true));
++                    }
++                }
++                None
++            };
++            match try_handle(ExportHandle::DmaBuf).or_else(|| try_handle(ExportHandle::OpaqueFd)) {
++                Some((mt, handle, dedicated)) => (Some(mt), Some(handle), dedicated),
++                None => (None, None, false),
++            }
+         };
+         #[cfg(not(target_os = "android"))]
+-        let shared_dmabuf_memory_type: Option<u32> = {
++        let (shared_dmabuf_memory_type, shared_export_handle, shared_export_dedicated): (
++            Option<u32>,
++            Option<ExportHandle>,
++            bool,
++        ) = {
+             let _ = (shared_memory_type, shared_coherent);
+-            None
++            (None, None, false)
+         };
+         Exports {
+             offered,
+             shared_dmabuf_memory_type,
++            shared_export_handle,
++            shared_export_dedicated,
+             shared_dmabuf_enabled: AtomicBool::new(false),
+             foreign: enabled(ash::ext::queue_family_foreign::NAME),
+             modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
+@@ -268,22 +315,32 @@ impl Exports {
+             .then_some(self.shared_dmabuf_memory_type)
+             .flatten()
+     }
++
++    /// Memory type index, handle type (`DMA_BUF_EXT` or `OPAQUE_FD`), and dedicated-allocation
++    /// requirement for exported `MemoryClass::Shared` pool allocations when enabled.
++    pub(crate) fn shared_export_spec(&self) -> Option<(u32, ExportHandle, bool)> {
++        let mt = self.shared_dmabuf_memory_type()?;
++        let handle = self.shared_export_handle?;
++        Some((mt, handle, self.shared_export_dedicated))
++    }
+ }
+ 
+ /// Startup probe on Android selecting a `HOST_VISIBLE | HOST_COHERENT` memory type allowed by a
+-/// `DMA_BUF`-external buffer's `memoryTypeBits` (preferring `shared_memory_type`, then
+-/// `HOST_CACHED`, then `DEVICE_LOCAL`) and verifying that a 64 KiB allocation exports a `dma-buf`
+-/// fd whose `mmap()` is read/write coherent with `vkMapMemory`.
++/// `DMA_BUF_EXT` or `OPAQUE_FD` external buffer's `memoryTypeBits` (preferring
++/// `shared_memory_type`, then `HOST_CACHED`, then `DEVICE_LOCAL`) and verifying that a 64 KiB
++/// allocation exports an fd whose `mmap()` is read/write coherent with `vkMapMemory`.
+ #[cfg(target_os = "android")]
+ unsafe fn probe_shared_dmabuf(
+     device: &ash::Device,
+     fds: &ash::khr::external_memory_fd::Device,
+     mem_props: &vk::PhysicalDeviceMemoryProperties,
+     shared_memory_type: u32,
++    handle: ExportHandle,
++    dedicated: bool,
+ ) -> Option<u32> {
+     const PROBE_LEN: u64 = 64 << 10;
+-    let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let vk_handle = handle.vk();
++    let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default().handle_types(vk_handle);
+     let buf_info = vk::BufferCreateInfo::default()
+         .push_next(&mut ext_buf)
+         .size(PROBE_LEN)
+@@ -325,14 +382,21 @@ unsafe fn probe_shared_dmabuf(
+         unsafe { device.destroy_buffer(buffer, None) };
+         return None;
+     };
+-    let mut export_info = vk::ExportMemoryAllocateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let mut export_info = vk::ExportMemoryAllocateInfo::default().handle_types(vk_handle);
+     let mut flags = memory::payload_flags();
+-    let alloc_info = vk::MemoryAllocateInfo::default()
+-        .allocation_size(req.size.max(PROBE_LEN))
++    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
++    let mut alloc_info = vk::MemoryAllocateInfo::default()
++        .allocation_size(if dedicated {
++            req.size
++        } else {
++            req.size.max(PROBE_LEN)
++        })
+         .memory_type_index(mt)
+         .push_next(&mut export_info)
+         .push_next(&mut flags);
++    if dedicated {
++        alloc_info = alloc_info.push_next(&mut dedicated_info);
++    }
+     let Ok(memory) = (unsafe { device.allocate_memory(&alloc_info, None) }) else {
+         unsafe { device.destroy_buffer(buffer, None) };
+         return None;
+@@ -344,7 +408,7 @@ unsafe fn probe_shared_dmabuf(
+         {
+             let fd_info = vk::MemoryGetFdInfoKHR::default()
+                 .memory(memory)
+-                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++                .handle_type(vk_handle);
+             if let Ok(fd) = unsafe { fds.get_memory_fd(&fd_info) } {
+                 let mapped = unsafe {
+                     libc::mmap(
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c81803e220891ea00f95bb95ee4d84f0500c2254..8e4b9a72c5d103f7a2614e90c3b85f4120d7e319 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4710,20 +4710,22 @@ fn make_allocation(
+         vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(asked.buffer);
+     let mut memory_at =
+         vk::MemoryOpaqueCaptureAddressAllocateInfo::default().opaque_capture_address(asked.memory);
+-    let export_dmabuf_mt = if class == MemoryClass::Shared && replay.is_none() {
+-        core.exports.shared_dmabuf_memory_type()
++    let export_spec = if class == MemoryClass::Shared && replay.is_none() {
++        core.exports.shared_export_spec()
+     } else {
+         None
+     };
+-    let export_dmabuf = export_dmabuf_mt.is_some();
++    let export_dmabuf = export_spec.is_some();
++    let export_handle = export_spec.map(|(_, h, _)| h);
++    let export_dedicated = export_spec.is_some_and(|(_, _, d)| d);
+     let (create, allocate) = match core.capture_replay.is_ok() && !export_dmabuf {
+         true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
+         false => Default::default(),
+     };
+-    let mut external_buf = vk::ExternalMemoryBufferCreateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+-    let mut export_mem = vk::ExportMemoryAllocateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let export_vk =
++        export_handle.map_or(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, |h| h.vk());
++    let mut external_buf = vk::ExternalMemoryBufferCreateInfo::default().handle_types(export_vk);
++    let mut export_mem = vk::ExportMemoryAllocateInfo::default().handle_types(export_vk);
+     let mut info = vk::BufferCreateInfo::default()
+         .flags(create)
+         .size(len)
+@@ -4743,16 +4745,26 @@ fn make_allocation(
+     let mut flags = vk::MemoryAllocateFlagsInfo::default()
+         .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | allocate);
+     let mut export_flags = payload_flags();
+-    let memory_type_index = export_dmabuf_mt.unwrap_or_else(|| core.memory_type(class));
++    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
++    let memory_type_index = export_spec
++        .map(|(mt, _, _)| mt)
++        .unwrap_or_else(|| core.memory_type(class));
+     let bits = requirements.memory_type_bits;
+     // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
+     // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
+     let alloc_result = if export_dmabuf {
+-        let allocate_info = vk::MemoryAllocateInfo::default()
+-            .allocation_size(requirements.size.max(len))
++        let mut allocate_info = vk::MemoryAllocateInfo::default()
++            .allocation_size(if export_dedicated {
++                requirements.size
++            } else {
++                requirements.size.max(len)
++            })
+             .memory_type_index(memory_type_index)
+             .push_next(&mut export_flags)
+             .push_next(&mut export_mem);
++        if export_dedicated {
++            allocate_info = allocate_info.push_next(&mut dedicated_info);
++        }
+         unsafe { allocate_spilling(core, class, bits, &allocate_info, len, site) }
+     } else {
+         let mut allocate_info = vk::MemoryAllocateInfo::default()
+@@ -4874,11 +4886,8 @@ fn make_allocation(
+             }
+         }
+         #[cfg(unix)]
+-        if export_dmabuf {
+-            match core
+-                .exports
+-                .handle(allocation.memory, crate::ExportHandle::DmaBuf)
+-            {
++        if let Some(handle) = export_handle {
++            match core.exports.handle(allocation.memory, handle) {
+                 Ok(fd) => allocation.dmabuf = Some(Arc::new(fd)),
+                 Err(error) => {
+                     free_allocation(core, allocation);
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 0043d530c4c9cce444d78f2e888492f77833940a..a7d9b4f12e30c68452a9f7013b8e4d6c9f1028ab 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2718;
++pub const RUNTIME_VERSION: u32 = 2719;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+-- 
+2.47.0

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.idroid.panel">
+    package="dev.idroid.y700">
     <!-- No versionCode or versionName here: scripts/build-apk.sh takes them from git. -->
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
@@ -50,7 +50,7 @@
 
     <application
         android:name=".IdroidApp"
-        android:label="iDroid"
+        android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:extractNativeLibs="true"
@@ -77,7 +77,7 @@
             android:supportsPictureInPicture="true"
             android:process=":watch"
             android:exported="false"
-            android:taskAffinity="dev.idroid.panel.watch"
+            android:taskAffinity="dev.idroid.y700.watch"
             android:launchMode="singleTask"
             android:excludeFromRecents="true"
             android:windowSoftInputMode="adjustNothing|stateHidden"
@@ -93,36 +93,34 @@
             android:exported="false"
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
-            android:taskAffinity="dev.idroid.panel.settings"
-            android:screenOrientation="portrait" />
+            android:taskAffinity="dev.idroid.y700.settings" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
-            android:theme="@style/Theme.Idroid"
-            android:screenOrientation="portrait" />
+            android:theme="@style/Theme.Idroid" />
         <provider
             android:name=".WatchSettings"
-            android:authorities="dev.idroid.panel.watchsettings"
+            android:authorities="dev.idroid.y700.watchsettings"
             android:exported="false" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"
-            android:authorities="dev.idroid.panel.logs"
+            android:authorities="dev.idroid.y700.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
         <!-- What iOS's AirDrop shares, to Quick Share (GuestAirDrop). -->
         <provider
             android:name=".AirDropProvider"
-            android:authorities="dev.idroid.panel.airdrop"
+            android:authorities="dev.idroid.y700.airdrop"
             android:exported="false"
             android:grantUriPermissions="true" />
         <provider
             android:name=".PrivilegeBinderProvider"
-            android:authorities="dev.idroid.panel.privilege"
+            android:authorities="dev.idroid.y700.privilege"
             android:exported="false" />
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="dev.idroid.panel.shizuku"
+            android:authorities="dev.idroid.y700.shizuku"
             android:enabled="true"
             android:exported="true"
             android:multiprocess="false"
@@ -209,7 +207,7 @@
         <!-- iOS's files in Android's Files app and file pickers (IosFiles). -->
         <provider
             android:name=".IosFiles"
-            android:authorities="dev.idroid.panel.files"
+            android:authorities="dev.idroid.y700.files"
             android:exported="true"
             android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">

@@ -859,7 +859,7 @@ func hidService(id *ids, name, product string, page, usage uint64, extra vDict) 
 		{"VendorID", vNum(0x05AC)}, {"ProductID", vNum(0)}, {"LocationID", vNum(0)},
 		{"PrimaryUsagePage", vNum(page)}, {"PrimaryUsage", vNum(usage)},
 		{"DeviceUsagePairs", vArray{vDict{{"DeviceUsagePage", vNum(page)}, {"DeviceUsage", vNum(usage)}}}},
-		{"ReportInterval", vNum(8333)}}
+		{"ReportInterval", vNum(6060)}}
 	for _, e := range extra {
 		props.set(e.k, e.v)
 	}
@@ -1084,7 +1084,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "21\n"
+const registryVersion = "22\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -1095,7 +1095,7 @@ const watchRegistryVersion = "3.9\n"
 const macRegistryVersion = "mac-13\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-12\n"
+const padRegistryVersion = "pad-13\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -1162,7 +1162,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n", "15\n", "16\n", "17\n", "18\n", "19\n", "20\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n", "15\n", "16\n", "17\n", "18\n", "19\n", "20\n", "21\n":
 		if err := migrateRegistry(root, dir); err != nil {
 			return true, err
 		}

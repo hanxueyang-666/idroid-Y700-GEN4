@@ -416,11 +416,11 @@ Sys open_haptic(int flags) {
 }
 
 // Guest processes share the host UID. Keep both FIFOs outside the guest root and
-// restrict the device nodes to the iPhone audio service.
+// restrict the device nodes to the iOS/iPadOS audio service.
 Sys open_microphone(int dflags, bool demand) {
   // Keep a reader on the demand pipe even when the panel loses focus. PCM is read-only.
   const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
-  if (!identity::phone() || strcmp(g_exe_path, "/usr/libexec/audiomxd") ||
+  if (!identity::ios() || strcmp(g_exe_path, "/usr/libexec/audiomxd") ||
       dflags != (mode | d::O_NONBLOCK_ | d::O_CLOEXEC_))
     return Sys::fail(d::EACCES_);
   char fifo[path::kMax];

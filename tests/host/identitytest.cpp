@@ -172,6 +172,20 @@ int main() {
         ++cfails;
       }
 
+      // 6. Custom iPad --panel (e.g. 1520x2432 16:10 full-screen) invalidates cache and writes marker.
+      write_cache();
+      if (!identity::sync_mobilegestalt_mode(proot.c_str(), 1520, 2432, false) ||
+          exists(mgcache) || !exists(marker)) {
+        fprintf(stderr, "FAIL custom iPad --panel cache invalidation\n");
+        ++cfails;
+      }
+      write_cache();
+      if (identity::sync_mobilegestalt_mode(proot.c_str(), 1520, 2432, false) ||
+          !exists(mgcache)) {
+        fprintf(stderr, "FAIL repeated custom iPad --panel cleared cache\n");
+        ++cfails;
+      }
+
       std::filesystem::remove_all(pbase, ec);
       _exit(cfails ? 1 : 0);
     }

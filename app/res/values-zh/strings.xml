@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="app_name">Y700 Panel</string>
+    <string name="about_fork_note">非官方联想拯救者 Y700 四代深度定制版（独立包名 dev.idroid.y700），基于 tiann/iDroid 按 GPL-3.0-or-later 修改构建。已禁用官方自动覆盖更新，请通过 GitHub Actions 重新构建升级。</string>
     <string name="status_first_boot">正在首次启动 iOS</string>
     <string name="status_first_boot_detail">大约需要一分钟，以后启动会更快。</string>
     <string name="status_failed">iOS 没有启动</string>
@@ -95,7 +97,7 @@
     <string name="battery_skip_confirm">仍然继续</string>
     <string name="battery_dont_ask">不再提醒</string>
     <string name="battery_settings_banner_detail">点按关闭电池优化，避免切回卡顿、响应缓慢或 iOS 被杀重启。</string>
-    <string name="vendor_hint">部分手机（小米、华为、OPPO、vivo 等）还需要在系统的应用设置中允许 iDroid 自启动和后台运行。</string>
+    <string name="vendor_hint">部分设备（联想/ZUXOS、小米、华为、OPPO、vivo 等）还需要在系统应用设置中允许自启动和后台无限制运行。</string>
 
     <string name="firmware_title">iOS 固件</string>
     <string name="firmware_body">适用于 %3$s 的 %5$s %1$s（%2$s），来自 Apple 的服务器：只下载 iDroid 用到的部分，共 %4$s。</string>
@@ -325,11 +327,32 @@
     <string name="mac_bar_handle_desc">展开 Mac 控制栏</string>
     <string name="settings_refresh">刷新率</string>
     <string name="settings_refresh_auto">自动</string>
-    <string name="settings_refresh_auto_detail">自动：按此屏幕的刷新率绘制</string>
+    <string name="settings_refresh_auto_detail">自动：按屏幕最高允许刷新率绘制（最高 165 Hz）</string>
+    <string name="settings_refresh_144">144 Hz</string>
+    <string name="settings_refresh_144_detail">144 Hz：144/165 Hz 高刷屏极致顺滑体验</string>
+    <string name="settings_refresh_120">120 Hz</string>
+    <string name="settings_refresh_120_detail">120 Hz：ProMotion 级流畅度与功耗平衡</string>
+    <string name="settings_refresh_90">90 Hz</string>
+    <string name="settings_refresh_90_detail">90 Hz：比 60 Hz 更流畅且更省电</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">60 Hz：画面更平稳，也更省电</string>
     <string name="settings_refresh_30">30 Hz（低配设备）</string>
     <string name="settings_refresh_30_detail">30 Hz：对较慢的处理器负担最小</string>
+    <string name="pad_display">iPad 显示分辨率</string>
+    <string name="pad_display_fit">16:10 满屏适配（推荐）</string>
+    <string name="pad_display_fit_detail">匹配平板 16:10 比例无黑边，同时将单帧显存控制在 32 MiB 池内</string>
+    <string name="pad_display_native">原生 3K（点对点）</string>
+    <string name="pad_display_native_detail">按平板原生像素分辨率渲染，获得最大工作区</string>
+    <string name="pad_display_stock">iPad mini 6 原版（1488×2266）</string>
+    <string name="pad_display_stock_detail">原始 iPad mini 6 分辨率（744×1133 pt @2x）</string>
+    <string name="settings_pad_capture_keys">所有按键交给 iPadOS</string>
+    <string name="settings_pad_capture_keys_on">前台时物理键盘只交给 iPadOS：Command、Ctrl、Alt 及系统快捷键（Cmd-Tab、Cmd-空格等）直达 iPadOS，不再被 Android 拦截。</string>
+    <string name="settings_pad_capture_keys_off">已关闭：键盘先交给 Android 处理系统快捷键。开启后可通过 Shizuku 或 Root 把 Command、Alt-Tab 等快捷键交给 iPadOS。</string>
+    <string name="pad_external_display">外接显示器（USB-C DP）</string>
+    <string name="pad_external_display_active">正在投屏至 %1$s · 点击切回平板屏幕</string>
+    <string name="pad_external_display_ready">已连接：%1$s · 点击投屏 iPadOS</string>
+    <string name="settings_video_hw_decode">硬件视频解码（H.264 / HEVC）</string>
+    <string name="settings_video_hw_decode_detail">通过 Android MediaCodec 硬件加速解码 1080p/4K H.264 与 HEVC 视频</string>
     <string name="settings_gpu_driver">GPU 驱动</string>
     <string name="settings_gpu_driver_auto">自动</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>

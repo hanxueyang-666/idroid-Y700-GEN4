@@ -1144,13 +1144,34 @@ void add_smc() {
 // service is there from the start, on a device whose device tree has haptics.
 void add_haptics() {
   int parent = -1;
+  int resources = -1;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     if (g_nodes[i].cls == "AHSFirmwareReadyNotifier") return;
     if (parent < 0 && g_nodes[i].name == "haptics-support-interface") parent = static_cast<int>(i);
+    if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
-  if (parent < 0) return;
+  if (parent < 0) {
+    // iPad device trees lack a stock Taptic Engine node; synthesize one under IOResources
+    // so iPadOS audio/haptic services drive Android's linear actuators too.
+    if (!identity::ios() || resources < 0) return;
+    Value hcls;
+    hcls.t = Value::kString;
+    hcls.s = "IOService";
+    Node iface;
+    iface.name = "haptics-support-interface";
+    iface.cls = "IOService";
+    iface.chain = {"IOService", "IORegistryEntry", "OSObject"};
+    iface.id = ++top;
+    iface.planes = 1;
+    iface.props.t = Value::kDict;
+    iface.props.dict = {{"IOClass", hcls}};
+    iface.parent = resources;
+    parent = static_cast<int>(g_nodes.size());
+    g_nodes[resources].children.push_back(parent);
+    g_nodes.push_back(std::move(iface));
+  }
   Value cls;
   cls.t = Value::kString;
   cls.s = "AHSFirmwareReadyNotifier";

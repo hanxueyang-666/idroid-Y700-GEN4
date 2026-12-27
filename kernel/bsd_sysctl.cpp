@@ -405,7 +405,7 @@ constexpr int kMotionOid = 0x1ffb;
 
 // One foreground sample, shared by the motion and heading callbacks in the app.
 Sys motion_value(const uint64_t* a) {
-  if (a[4] || !identity::phone() || !panel::motion_client(g_exe_path)) return Sys::fail(d::EPERM_);
+  if (a[4] || !identity::ios() || !panel::motion_client(g_exe_path)) return Sys::fail(d::EPERM_);
   uint8_t sample[152];  // guest/panel/Motion.h
   uint64_t length = sizeof sample, cap = 0;
   if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();

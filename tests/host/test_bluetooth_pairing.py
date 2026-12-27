@@ -239,29 +239,29 @@ STUBS = {
             return new BluetoothServerSocket();
         }
     """,
-    "dev.idroid.panel.Kernel": """
+    "dev.idroid.y700.Kernel": """
         static int gen = 1;
         static boolean carPlay = true;
         static int generation() { return gen; }
         static boolean carPlayBluetooth() { return carPlay; }
     """,
-    "dev.idroid.panel.Device": """
+    "dev.idroid.y700.Device": """
         static final Device PHONE = new Device();
         static final Device WATCH = new Device();
         static Device active = PHONE;
         static Device current(android.content.Context c) { return active; }
     """,
-    "dev.idroid.panel.BluetoothLink": """
+    "dev.idroid.y700.BluetoothLink": """
         static android.bluetooth.BluetoothAdapter adapter = new android.bluetooth.BluetoothAdapter();
         static boolean permitted = true;
         static boolean permitted(android.content.Context c) { return permitted; }
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return adapter; }
     """,
-    "dev.idroid.panel.BluetoothInquiry": """
+    "dev.idroid.y700.BluetoothInquiry": """
         static boolean idle(android.content.Context c, android.bluetooth.BluetoothAdapter a) { return true; }
         static int deviceClass(android.bluetooth.BluetoothClass cls) { return cls.getDeviceClass(); }
     """,
-    "dev.idroid.panel.BluetoothOutput": """
+    "dev.idroid.y700.BluetoothOutput": """
         BluetoothOutput(android.content.Context c, android.bluetooth.BluetoothDevice d,
                 android.net.LocalSocket s, BluetoothCarPlay.Session car) {}
         static int keySize(android.content.Context c, android.bluetooth.BluetoothDevice d) { return 16; }
@@ -269,7 +269,7 @@ STUBS = {
         void stop() {}
         public void run() {}
     """,
-    "dev.idroid.panel.BluetoothRfcomm": """
+    "dev.idroid.y700.BluetoothRfcomm": """
         interface Factory { Accessory open(GuestPort toGuest) throws java.io.IOException; }
         interface Accessory { void send(byte[] data) throws java.io.IOException; void close(); }
         interface GuestPort {
@@ -282,7 +282,7 @@ STUBS = {
             public void run() {}
         }
     """,
-    "dev.idroid.panel.BluetoothHandoff": """
+    "dev.idroid.y700.BluetoothHandoff": """
         interface Target {
             void handoff(String ssid, String passphrase, String host, int port);
             default boolean joining() { return false; }
@@ -292,14 +292,14 @@ STUBS = {
         BluetoothHandoff(Target t) {}
         void accept(byte[] data) {}
     """,
-    "dev.idroid.panel.CarPlay": """
+    "dev.idroid.y700.CarPlay": """
         static BluetoothHandoff.Target handoffTarget() { return null; }
         static Object route() { return null; }
         static int requestSession() { return 0; }
     """,
 }
 
-DRIVER = """package dev.idroid.panel;
+DRIVER = """package dev.idroid.y700;
 
 import android.app.Activity;
 import android.bluetooth.BluetoothServerSocket;
@@ -511,4 +511,4 @@ class BluetoothPairingFocusTest(unittest.TestCase):
                        ("BluetoothPairing", "BluetoothCarPlay", "BluetoothDiscovery")]
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"), *sources], check=True)
-            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.PairingReplay"], check=True, timeout=15)
+            subprocess.run(["java", "-cp", tmp, "dev.idroid.y700.PairingReplay"], check=True, timeout=15)
