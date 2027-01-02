@@ -31,39 +31,55 @@ EXPECTED_HOST_ORDER = [
     "rlimittest",
     "socktest",
     "netiftest",
+    "bsdifmibtest",
     "stattest",
+    "specialporttest",
     "bsdproctest",
     "procstatparsetest",
+    "backlighttest",
     "xattrtest",
+    "pkgspawntest",
     "bundletest",
     "bluetoothtest",
     "bluetoothaudiotest",
     "audiolinktest",
+    "panelresendtest",
     "torchtest",
     "wifitest",
+    "wifibandtest",
     "fileporttest",
     "sensorstest",
     "batterytest",
     "cellulartest",
     "msgtest",
     "psettest",
+    "kcdatatest",
     "memobjtest",
     "memobjsparsetest",
     "memobjsnapshotpintest",
     "memobjsharedsnapshottest",
+    "protectedreadtest",
     "identitytest",
     "deviceidtest",
     "iokittest",
     "scalertest",
     "signtest",
     "sigpendingtest",
+    "personatest",
     "semtest",
+    "mutexslottest",
+    "chroottest",
+    "sysvmsgtest",
     "sysvsemtest",
     "sysvshmtest",
     "codesigntest",
+    "adhocsigntest",
+    "installchoicetest",
     "vmforktest",
+    "forklocktest",
     "knownfiletest",
     "sigwaittest",
+    "faultstatetest",
     "sysctltest",
     "framehinttest",
     "gpulocktest",
@@ -76,28 +92,35 @@ EXPECTED_HOST_ORDER = [
     "signalkevtest",
     "keventdeletetest",
     "keventservicetest",
+    "keventwaitingtest",
     "vulkanadapttest",
     "vulkanshimtest",
     "gpuperftest",
     "memwarmtest",
     "readaheadtest",
     "cputopotest",
+    "startordertest",
+    "startorderexectest",
     "iosurfacetest",
     "surfaceexittest",
     "avcseektest",
     "avctest",
     "bsdlocktest",
+    "bsdmisctest",
     "carplaytouchtest",
     "videosurfacetest",
     "plainformtest",
     "isacompattest",
     "rcpc2test",
     "panelreadtest",
+    "panelclientstest",
     "logtest",
     "displaysockettest",
     "regiontest",
     "akstest",
+    "akscryptotest",
     "acmtest",
+    "amfitest",
     "commpagetest",
     "countertest",
     "aiotest",
@@ -110,12 +133,18 @@ EXPECTED_HOST_ORDER = [
     "inocachetest",
     "procpathtest",
     "fchmodexttest",
+    "clonecuttest",
     "semopentest",
+    "freadlinktest",
+    "fsynctest",
+    "mknodtest",
     "displayrefreshtest",
     "displaygatetest",
     "displayeventstest",
     "displaygeometrytest",
     "displayreleasetest",
+    "displayrelaytest",
+    "statusmemtest",
     "keygrabtest",
     "scalertransfertest",
     "clipboardrestoretest",
@@ -124,16 +153,24 @@ EXPECTED_HOST_ORDER = [
     "diskimagetest",
     "dirstatstest",
     "methodreplytest",
+    "mmapfixedtest",
     "mmaptailtest",
+    "workermasktest",
     "workqueue_pending",
     "sandboxtest",
     "owncontainertest",
     "keventactivetest",
+    "keventvnodetest",
     "fseventsidtest",
+    "attributeeventtest",
     "vmfixedclaimtest",
     "qosnicetest",
     "pthreadcanceltest",
     "stacklayouttest",
+    "writenofollowtest",
+    "disknodeopentest",
+    "openbyidtest",
+    "taskporttest",
     "workqtest",
     "locktest",
 ]
@@ -141,6 +178,7 @@ EXPECTED_HOST_ORDER = [
 
 def write_executable(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)  # (another name of the same file keeps what it has)
     path.write_text(content, encoding="utf-8")
     path.chmod(0o755)
 
@@ -171,15 +209,24 @@ class HostWrapperTest(unittest.TestCase):
         write_executable(root / "tests" / "host" / "triagelogtest.sh", "#!/bin/sh\nexit 0\n")
 
         log_path = root / "exec.log"
+        # One file for all that do the same, by hard links: macOS checks each new executable
+        # when it is first run, a quarter of a second for each.
+        made: dict[str, Path] = {}
         for name in EXPECTED_HOST_ORDER:
-            lines = ["#!/bin/sh", f'printf "%s\\n" "{name}" >> "{log_path}"']
+            lines = ["#!/bin/sh", f'printf "%s\\n" "${{0##*/}}" >> "{log_path}"']
             if name in failing:
                 lines.append("exit 1")
             else:
                 if name in printers:
                     lines.append("printf 'done\\n'")
                 lines.append("exit 0")
-            write_executable(root / "build" / "host" / name, "\n".join(lines) + "\n")
+            content = "\n".join(lines) + "\n"
+            path = root / "build" / "host" / name
+            if content in made:
+                os.link(made[content], path)
+            else:
+                write_executable(path, content)
+                made[content] = path
 
         return root, log_path
 
@@ -226,7 +273,7 @@ class HostWrapperTest(unittest.TestCase):
         root, log_path = self.make_workspace()
         home = root / "home"
         sdk = root / "Android SDK"
-        pinned = Path("ndk/29.0.14206865")
+        pinned = Path("ndk/30.0.16248370")
         default = home / "dev/env/android-sdk" / pinned
         override = root / "custom NDK"
         bin_dir = Path("toolchains/llvm/prebuilt/test/bin")
@@ -263,7 +310,13 @@ class HostWrapperTest(unittest.TestCase):
 
     def test_missing_prebuilt_uses_native_fallback(self):
         root, log_path = self.make_workspace()
-        for name in ("memobjsparsetest", "tsdtest", "workqtest"):
+        # An older set of binaries passes for one with every test but those the script asks for.
+        script = TEST_HOST_SH.read_text(encoding="utf-8")
+        required = script.split('PREBUILT_TESTS="', 1)[1].split('"', 1)[0].split()
+        missing = set(EXPECTED_HOST_ORDER) - set(required)
+        self.assertIn("tsdtest", missing)
+        self.assertIn("mknodtest", missing)
+        for name in missing:
             (root / "build" / "host" / name).unlink()
         # The workqtest fallback links objects from the caller's temporary directory.
         tmpdir = root / "Build Temp"

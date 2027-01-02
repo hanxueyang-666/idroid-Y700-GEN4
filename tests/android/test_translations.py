@@ -107,6 +107,19 @@ class TranslationTest(unittest.TestCase):
         """)
         self.check()
 
+    def test_formatted_string_requires_escaped_percent_in_its_translation(self):
+        # A string that writes an escaped percent is formatted, so a translation of it that
+        # writes a bare one would throw at format time. Dropping the percent is allowed.
+        for default in ("50%% charged", r"50\u0025\u0025 charged"):
+            with self.subTest(default=default):
+                self.write("values/battery.xml", f'<string name="battery">{default}</string>')
+                self.write("values-es/battery.xml", '<string name="battery">50% de carga</string>')
+                self.check(error="battery: unsupported format")
+                for text in ("50%% de carga", "50 de carga"):
+                    with self.subTest(text=text):
+                        self.write("values-es/battery.xml", f'<string name="battery">{text}</string>')
+                        self.check()
+
     def test_plain_text_and_empty_translation(self):
         self.write("values/battery.xml", '<string name="battery">100% charged</string>')
         self.write("values-es/battery.xml", '<string name="battery">100% de carga</string>')
@@ -123,6 +136,17 @@ class TranslationTest(unittest.TestCase):
         for text in (r"\\u0020", r"\\n", r"\nNota\t"):
             self.write("values-es/note.xml", f'<string name="note">{text}</string>')
             self.check()
+
+    def test_quoted_blank_text(self):
+        self.write("values/note.xml", '<string name="note">Note</string>')
+        for blank in ('""', '&quot;  &quot;', r'"\n\t\u0020"'):
+            with self.subTest(blank=blank):
+                self.write("values-es/note.xml", f'<string name="note" formatted="false">{blank}</string>')
+                self.check(error="note: empty text")
+        for text in (r'\"', r'\u0022', r'"\\"', '"Nota"'):
+            with self.subTest(text=text):
+                self.write("values-es/note.xml", f'<string name="note">{text}</string>')
+                self.check()
 
     def write_plurals(self, folder, *forms):
         items = "".join(f'<item quantity="{q}">{text}</item>' for q, text in forms)

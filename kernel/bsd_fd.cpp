@@ -31,6 +31,7 @@ bool listed_at(const uint8_t* block, size_t used, size_t* at, Listed* out) {
   if (reclen < 22 || reclen > used - *at || reclen < 22 + namlen) return false;
   memcpy(&out->ino, block + *at, 8);
   out->namlen = namlen;
+  out->type = block[*at + 20];
   out->name = reinterpret_cast<const char*>(block + *at + 21);
   *at += reclen;
   return true;
@@ -52,7 +53,9 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
   size_t used = 0;
   while (true) {
     off_t pos = lseek(fd, 0, SEEK_CUR);
-    long n = syscall(SYS_getdents64, fd, buf, sizeof buf < cap ? sizeof buf : cap);
+    long n;
+    do n = syscall(SYS_getdents64, fd, buf, sizeof buf < cap ? sizeof buf : cap);
+    while (n < 0 && errno == EINTR);
     if (n < 0) {
       *err = d::err(errno);
       return -1;

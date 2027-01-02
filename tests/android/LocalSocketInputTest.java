@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.y700;
+package dev.idroid.panel;
 
 import java.io.DataInputStream;
 import java.io.IOException;

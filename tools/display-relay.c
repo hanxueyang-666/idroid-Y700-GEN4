@@ -4,7 +4,7 @@
 // descriptors they hold, between a host that cannot connect to the app's socket and the app.
 // The host makes a socket pair and runs this as the app's user with one end inherited:
 //
-//   run-as dev.idroid.y700 <this> FD
+//   run-as dev.idroid.panel <this> FD
 //
 // (the app's package carries it as lib/arm64-v8a/libidroidrelay.so, a file any user may run).
 // It connects to the app's socket and ends when either side does.
@@ -100,8 +100,9 @@ int main(int argc, char** argv) {
   int host = (int)parsed_fd;
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
-  const char* name = getenv(IDROID_COMPANION_DISPLAY_ENV) ? IDROID_COMPANION_DISPLAY_NAME : IDROID_DISPLAY_LINK_NAME;
-  const size_t n = strlen(name);
+  char name[64];
+  const size_t n = idroid_display_socket_name(name, sizeof name, getenv(IDROID_COMPANION_DISPLAY_ENV) != NULL);
+  if (n == 0) return 1;
   memcpy(sa.sun_path + 1, name, n);
   const socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
   for (;;) {  // until the app is there, for as long as the host is

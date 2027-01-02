@@ -154,6 +154,17 @@ static void spin_wait_tests(std::atomic<uint32_t>* word) {
   took = now() - t0;
   check(!r && left == 0 && took >= 0.002 && took < 0.1, "a watch ends at the timeout");
 
+  // While g_spin_suppressed is true (panel hidden), spin_for_change returns immediately without spinning.
+  std::atomic<bool> suppressed{true};
+  shm::g_spin_suppressed = &suppressed;
+  int64_t sup_left = 50 * 1000 * 1000;
+  t0 = now();
+  r = shm::spin_for_change(shm::SpinSite::kMachRcv, 4, word, 1, &sup_left);
+  took = now() - t0;
+  shm::g_spin_suppressed = nullptr;
+  check(!r && sup_left == 50 * 1000 * 1000 && took < 0.005,
+        "g_spin_suppressed skips busy-wait immediately");
+
   // A watch without a timeout ends at the cap and leaves the sleep to the caller.
   shm::g_spin_cap_us = 5000;
   t0 = now();
@@ -181,6 +192,31 @@ static void spin_wait_tests(std::atomic<uint32_t>* word) {
   took = now() - t0;
   signaler.join();
   check(r && word->load() == 1 && took < 0.15, "a signal ends the watch");
+
+  // Only while it is the waiter's turn: a watch ends as another waiter comes in front of it,
+  // without a miss (its next wait is watched), and none starts behind one.
+  std::atomic<uint32_t> last{1};
+  std::atomic<bool> timed{false};
+  std::thread other([&last, &timed] {
+    while (!timed.load()) std::this_thread::yield();
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+    last.store(2);
+  });
+  t0 = now();
+  timed.store(true);
+  r = shm::spin_for_change(shm::SpinSite::kWorker, 7, word, 1, nullptr, &last, 1);
+  took = now() - t0;
+  other.join();
+  check(!r && took >= 0.001 && took < 0.15, "a watch ends as another waiter comes in front");
+  t0 = now();
+  r = shm::spin_for_change(shm::SpinSite::kWorker, 7, word, 1, nullptr, &last, 1);
+  check(!r && now() - t0 < 0.1, "no watch behind another waiter");
+  shm::g_spin_cap_us = 5000;
+  t0 = now();
+  r = shm::spin_for_change(shm::SpinSite::kWorker, 7, word, 1, nullptr, &last, 2);
+  check(!r && now() - t0 >= 0.004, "a watch cut short is no miss");
+  shm::g_spin_cap_us = 200000;
 
   // Never under an shm::Lock: an exiting sibling waits for those.
   shm::Lock lock;

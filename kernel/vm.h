@@ -9,12 +9,25 @@
 namespace idroid::vm {
 
 inline constexpr uint64_t kPage = 0x4000;
-inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
+inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: normal __PAGEZERO and allocator base
+// The static host executable and its heap use low addresses. On a Mac reserve
+// the top 3 GiB of the low word when free. Only a main image explicitly linked
+// with a smaller guard can use it. The reservation survives exec, the floor
+// belongs to the current image and is inherited across fork.
+inline constexpr uint64_t kMacLowBase = 1ull << 30;
+inline uint64_t g_reserved_lo = kGuestLo;
+inline uint64_t g_guest_lo = kGuestLo;
+inline uint64_t reserved_lo() { return g_reserved_lo; }
+inline uint64_t guest_lo() { return g_guest_lo; }
+void set_pagezero(uint64_t size);
+
 // WebKit needs a contiguous 32 GiB mmap for Gigacage on iOS, and a 128 GiB mmap
 // (trimmed to a 64 GiB-aligned 64 GiB region) on macOS. The fixed 34–50 GiB
 // reservation splits the address space below the commpages.
-inline constexpr uint64_t kGuestHiDefault = 0x1800000000ull;  // 96 GiB (iOS/watchOS/iPadOS)
-inline constexpr uint64_t kGuestHiMac = 0x3000000000ull;      // 192 GiB (macOS: 128 GiB above commpages)
+inline constexpr uint64_t kGuestHiDefault = 0x1800000000ull;      // 96 GiB (iOS/watchOS/iPadOS)
+inline constexpr uint64_t kGuestHiMacLegacy = 0x3000000000ull;    // 192 GiB legacy macOS fallback
+inline constexpr uint64_t kGuestHiMacFallback = 0x4000000000ull;  // 256 GiB fallback
+inline constexpr uint64_t kGuestHiMac = 0x5000000000ull;          // 320 GiB (macOS: 256 GiB above commpages; PartitionAlloc + V8 128 GiB + Oilpan 32 GiB)
 inline constexpr uint64_t kGuestHiMax = kGuestHiMac;
 inline uint64_t g_guest_hi = kGuestHiDefault;
 inline uint64_t guest_hi() { return g_guest_hi; }
@@ -44,10 +57,13 @@ inline bool heap_fits_range(uint64_t len, uint64_t align) {
 
 inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
-inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < guest_hi(); }
-inline bool range_in_guest(uint64_t a, uint64_t len) {
+inline bool in_guest(uint64_t a) { return a >= guest_lo() && a < guest_hi(); }
+inline bool range_in_guest_from(uint64_t a, uint64_t len, uint64_t lo) {
   uint64_t hi = guest_hi();
-  return a >= kGuestLo && a <= hi && len <= hi - a;
+  return a >= lo && a <= hi && len <= hi - a;
+}
+inline bool range_in_guest(uint64_t a, uint64_t len) {
+  return range_in_guest_from(a, len, guest_lo());
 }
 
 // Validates BSD mprotect(addr, len) bounds against guest 16 KiB page granularity: XNU
@@ -91,6 +107,16 @@ void reset_keeping(const Range* kept, int nkept);
 // overlapping them forces a full remap on the next exec.
 void set_ro_cache_ranges(const Range* ranges, int nranges);
 void note_ro_cache_write(uint64_t addr, uint64_t len);
+// The shared cache's data, mapped writable whatever its initial protection. While a range is
+// as the loader mapped it, the guest turning it read-only or writable needs no host call.
+void set_cache_data(const Range* ranges, int nranges);
+// Something else than that happened to [addr, addr+len): its ranges are the host's to answer for.
+void note_cache_data_change(uint64_t addr, uint64_t len);
+// Whether the range set_cache_data had at `index` still is as the loader mapped it.
+bool cache_data_plain(int index);
+// Whether `prot` (host bits) on this range is already granted. A store to a constant dyld
+// turned read-only then succeeds where XNU faults: nothing but a stray one does it.
+bool cache_data_protect(uint64_t addr, uint64_t len, int prot);
 bool ro_cache_dirty();
 void clear_ro_cache_dirty();
 
@@ -107,6 +133,12 @@ bool fault_is_protection(int si_code, uint64_t addr);
 // Atomically checks that page-aligned [addr, addr+round_up(len)) is free in the guest
 // range and marks it used under the allocator lock; false if invalid or any page is used.
 bool claim_if_free(uint64_t addr, uint64_t len);
+// As claim_if_free. When preserve_oilpan is set and a 32 GiB Oilpan run was free in
+// [kHeapRangeHi, g_guest_hi), the claim is rolled back unless that run remains.
+bool claim_reservation(uint64_t addr, uint64_t len, bool preserve_oilpan);
+// True for a guest anonymous PROT_NONE non-heap reservation of 128 GiB or more on a
+// macOS guest whose address space is at least 256 GiB: V8's partial sandbox.
+bool preserve_oilpan_reservation(uint64_t len, int prot, bool heap, bool anon);
 // Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).
 uint64_t mapped_bytes();
 
@@ -114,7 +146,8 @@ uint64_t mapped_bytes();
 // used and returns it; 0 if none. align is a power of two >= kPage. heap: a heap-tagged
 // request (malloc's, CoreServices'), whose range [kHeapRangeLo, kHeapRangeHi) is; anything
 // else is placed there only when no other free range will do, whatever its hint.
-uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage, bool heap = false);
+uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage, bool heap = false,
+                  bool preserve_oilpan = false);
 
 // Returns a range to PROT_NONE reservation and marks it free.
 void release(uint64_t addr, uint64_t len);
@@ -122,6 +155,9 @@ void release(uint64_t addr, uint64_t len);
 // mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 // (ANYWHERE 0x1, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot);
+// As map_anon, but for an internal placeholder that a memory object or remap replaces.
+// Placement stays the same; the Oilpan reservation guard does not apply.
+int map_placeholder(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot);
 // As map_anon, but install an already populated, page-aligned host mapping
 // with protection prot in one move. The caller still owns it on failure.
 int map_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot, void* staged);

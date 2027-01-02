@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.y700;
+package dev.idroid.panel;
 
-import dev.idroid.y700.StopwatchPair.Sample;
+import dev.idroid.panel.StopwatchPair.Sample;
 import java.io.IOException;
 
 public class StopwatchPairTest {

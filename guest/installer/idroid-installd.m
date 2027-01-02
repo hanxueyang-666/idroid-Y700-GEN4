@@ -52,16 +52,17 @@
 
 #include "adhoc_sign.h"
 #include "clipboard_restore.h"
+#include "install_choice.h"
 #import "install_transaction.h"
 #import "install_registration.h"
 #import "jb_sync.h"
 #import "network_check.h"
+#include "pkg_spawn.h"
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
 - (BOOL)openApplicationWithBundleID:(NSString *)identifier;
 - (BOOL)_LSPrivateRebuildApplicationDatabasesForSystemApps:(BOOL)system internal:(BOOL)internal user:(BOOL)user;
-- (BOOL)openSensitiveURL:(NSURL*)url withOptions:(NSDictionary*)options;
 - (BOOL)applicationIsInstalled:(NSString*)bundleID;
 @end
 
@@ -120,7 +121,11 @@ static BOOL gBootOrientationPending;
 // "unlocked" whatever the lock is, and what it is told goes nowhere. So each question and
 // command runs in a process of its own (this program with kOrientationHelper), which
 // connects afresh.
+#ifdef IDROID_HOST_BRIDGE_EMBEDDED
+static const char kSelf[] = "/usr/libexec/idroid-daemon";
+#else
 static const char kSelf[] = "/usr/libexec/idroid-installd";
+#endif
 static const char kOrientationHelper[] = "--orientation-lock";
 
 // The helper: `what` is "query", "lock" or "unlock". Exits 1 locked, 0 unlocked, 2 no answer.
@@ -143,7 +148,7 @@ static int orientationLockHelper(const char *what) {
 static int runOrientationHelper(const char *what) {
   char *argv[] = {(char *)kSelf, (char *)kOrientationHelper, (char *)what, NULL};
   pid_t pid;
-  int err = posix_spawn(&pid, kSelf, NULL, NULL, argv, *_NSGetEnviron());
+  int err = pkgSpawn(&pid, kSelf, NULL, 0, argv, *_NSGetEnviron());
   if (err != 0) {
     NSLog(@"orientation-lock helper: %s", strerror(err));
     return -1;
@@ -359,31 +364,282 @@ static NSDictionary* bundleInfo(NSString* dir, NSMutableDictionary<NSString*, id
   return ok ? info : nil;
 }
 
+static NSString* frameworkNeedleForRel(NSString* relUnderFrameworks) {
+  NSRange slash = [relUnderFrameworks rangeOfString:@"/"];
+  if (slash.location != NSNotFound) {
+    NSString* top = [relUnderFrameworks substringToIndex:slash.location];
+    if ([top hasSuffix:@".framework"]) return [NSString stringWithFormat:@"/%@/", top];
+  }
+  NSString* base = relUnderFrameworks.lastPathComponent;
+  if (base.length) return [NSString stringWithFormat:@"/%@", base];
+  return nil;
+}
+
+static void ensureSharedFwScan(NSString* appDir, NSArray<NSString*>* appEntries,
+                               AdhocFrameworkScan* sharedScan, BOOL* sharedScanned) {
+  if (!sharedScan || !sharedScanned || *sharedScanned) return;
+  *sharedScanned = YES;
+  if (!appDir || !appEntries.count) return;
+  for (NSString* rel in appEntries) {
+    if (![rel hasPrefix:@"Frameworks/"]) continue;
+    NSString* sub = [rel substringFromIndex:11 /* strlen("Frameworks/") */];
+    NSString* needle = frameworkNeedleForRel(sub);
+    if (!needle) continue;
+    NSString* full = [appDir stringByAppendingPathComponent:rel];
+    adhoc_fw_scan_add(sharedScan, full.fileSystemRepresentation, needle.UTF8String);
+  }
+}
+
+static BOOL binaryNeedsCloudKit(NSString* exePath, NSString* bundleDir, BOOL isAppex,
+                                NSString* appDir, NSArray<NSString*>* appEntries,
+                                AdhocFrameworkScan* sharedScan, BOOL* sharedScanned) {
+  if (adhoc_macho_links_dylib(exePath.fileSystemRepresentation, "/CloudKit.framework/")) return YES;
+  if (!appDir || !appEntries.count) return NO;
+  ensureSharedFwScan(appDir, appEntries, sharedScan, sharedScanned);
+  if (!isAppex) {
+    if (!sharedScan) return NO;
+    for (size_t i = 0; i < sharedScan->count; ++i) {
+      if (sharedScan->items[i].links_cloudkit) return YES;
+    }
+    return NO;
+  }
+  NSString* appSlash = [appDir hasSuffix:@"/"] ? appDir : [appDir stringByAppendingString:@"/"];
+  NSString* localFwPrefix = nil;
+  if ([bundleDir hasPrefix:appSlash]) {
+    localFwPrefix =
+        [[[bundleDir substringFromIndex:appSlash.length] stringByAppendingString:@"/"]
+            stringByAppendingString:@"Frameworks/"];
+  }
+  NSMutableArray<NSString*>* paths = [NSMutableArray array];
+  NSMutableArray<NSString*>* needles = [NSMutableArray array];
+  if (localFwPrefix) {
+    for (NSString* rel in appEntries) {
+      if (![rel hasPrefix:localFwPrefix]) continue;
+      NSString* sub = [rel substringFromIndex:localFwPrefix.length];
+      NSString* needle = frameworkNeedleForRel(sub);
+      if (!needle) continue;
+      [paths addObject:[appDir stringByAppendingPathComponent:rel]];
+      [needles addObject:needle];
+    }
+  }
+  NSUInteger count = paths.count;
+  const char** cPaths = count ? calloc(count, sizeof(const char*)) : NULL;
+  const char** cNeedles = count ? calloc(count, sizeof(const char*)) : NULL;
+  if (count && (!cPaths || !cNeedles)) {
+    free(cPaths);
+    free(cNeedles);
+    return NO;
+  }
+  for (NSUInteger i = 0; i < count; ++i) {
+    cPaths[i] = paths[i].fileSystemRepresentation;
+    cNeedles[i] = needles[i].UTF8String;
+  }
+  BOOL needed = adhoc_binary_needs_cloudkit_cached(exePath.fileSystemRepresentation, sharedScan,
+                                                   cPaths, cNeedles, count);
+  free(cPaths);
+  free(cNeedles);
+  return needed;
+}
+
+static BOOL binaryNeedsSiri(NSString* exePath, NSString* bundleDir, BOOL isAppex,
+                                NSString* appDir, NSArray<NSString*>* appEntries,
+                                AdhocFrameworkScan* sharedScan, BOOL* sharedScanned) {
+  if (adhoc_macho_links_dylib(exePath.fileSystemRepresentation, "/Intents.framework/")) return YES;
+  if (!appDir || !appEntries.count) return NO;
+  ensureSharedFwScan(appDir, appEntries, sharedScan, sharedScanned);
+  if (!isAppex) {
+    if (!sharedScan) return NO;
+    for (size_t i = 0; i < sharedScan->count; ++i) {
+      if (sharedScan->items[i].links_intents) return YES;
+    }
+    return NO;
+  }
+  NSString* appSlash = [appDir hasSuffix:@"/"] ? appDir : [appDir stringByAppendingString:@"/"];
+  NSString* localFwPrefix = nil;
+  if ([bundleDir hasPrefix:appSlash]) {
+    localFwPrefix =
+        [[[bundleDir substringFromIndex:appSlash.length] stringByAppendingString:@"/"]
+            stringByAppendingString:@"Frameworks/"];
+  }
+  NSMutableArray<NSString*>* paths = [NSMutableArray array];
+  NSMutableArray<NSString*>* needles = [NSMutableArray array];
+  if (localFwPrefix) {
+    for (NSString* rel in appEntries) {
+      if (![rel hasPrefix:localFwPrefix]) continue;
+      NSString* sub = [rel substringFromIndex:localFwPrefix.length];
+      NSString* needle = frameworkNeedleForRel(sub);
+      if (!needle) continue;
+      [paths addObject:[appDir stringByAppendingPathComponent:rel]];
+      [needles addObject:needle];
+    }
+  }
+  NSUInteger count = paths.count;
+  const char** cPaths = count ? calloc(count, sizeof(const char*)) : NULL;
+  const char** cNeedles = count ? calloc(count, sizeof(const char*)) : NULL;
+  if (count && (!cPaths || !cNeedles)) {
+    free(cPaths);
+    free(cNeedles);
+    return NO;
+  }
+  for (NSUInteger i = 0; i < count; ++i) {
+    cPaths[i] = paths[i].fileSystemRepresentation;
+    cNeedles[i] = needles[i].UTF8String;
+  }
+  BOOL needed = adhoc_binary_needs_siri_cached(exePath.fileSystemRepresentation, sharedScan,
+                                                   cPaths, cNeedles, count);
+  free(cPaths);
+  free(cNeedles);
+  return needed;
+}
+
 // Ad-hoc signs the Mach-O at `path` if it is unsigned, or re-signs an app/appex main
 // executable whose existing signature lacks keychain entitlements. Its signing identifier
 // is its parent bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its
 // own name. The main executable of an app or app extension bundle gets the team and
-// keychain entitlements.
+// keychain entitlements (plus CloudKit entitlements when it or its embedded/shared
+// frameworks link CloudKit.framework, which otherwise aborts unsigned apps on launch).
 static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache,
-                                         BOOL allowResign) {
+                                       BOOL allowResign, NSString* appDir,
+                                       NSArray<NSString*>* appEntries,
+                                       AdhocFrameworkScan* sharedScan, BOOL* sharedScanned) {
   NSString* dir = path.stringByDeletingLastPathComponent;
   NSDictionary* info = bundleInfo(dir, cache);
   NSString* ident = info ? info[@"CFBundleIdentifier"] : path.lastPathComponent;
   id exe = info[@"CFBundleExecutable"];
+  BOOL isApp = [dir.pathExtension isEqualToString:@"app"];
+  BOOL isAppex = [dir.pathExtension isEqualToString:@"appex"];
   BOOL main = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent] &&
-              ([dir.pathExtension isEqualToString:@"app"] || [dir.pathExtension isEqualToString:@"appex"]);
-  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign};
+               ([dir.pathExtension isEqualToString:@"app"] || [dir.pathExtension isEqualToString:@"appex"]);
+  BOOL cloudkit = main && allowResign &&
+                   binaryNeedsCloudKit(path, dir, isAppex, appDir, appEntries,
+                                       sharedScan, sharedScanned);
+  // Intents' INPreferences raises NSInternalInconsistencyException in a process without the Siri
+  // entitlement (#6231), so an app that links Intents.framework gets it, as with CloudKit.
+  BOOL siri = main && allowResign &&
+              binaryNeedsSiri(path, dir, isAppex, appDir, appEntries, sharedScan, sharedScanned);
+  // An app's or an extension's main executable gets the installer's entitlement set as its whole
+  // set; a file that is not the main executable is signed only when it carries no signature yet.
+  // An app that is already installed keeps the keychain group its saved items belong to, which is
+  // read from the executable the installed copy runs. That group is the keychain access group
+  // only: the shared application group the app was installed with is carried over separately.
+  // A bundle whose main executable the signer cannot sign, such as a Watch companion built for
+  // arm64_32, is left as it shipped: replacement is required only where it can happen.
+  const BOOL replace = main && allowResign && adhoc_file_has_arm64(path.fileSystemRepresentation);
+  NSString *installedExePath = nil;
+  if (replace) {
+    LSApplicationProxy *installed =
+        [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
+    NSString *bundle = installed.bundleURL.path;
+    // An extension is registered under its containing application, so the lookup above answers
+    // nothing for it. The containing app is the one this payload belongs to, not a prefix of the
+    // extension's identifier: com.example.app.widgets.today belongs to com.example.app, and
+    // stripping the last component would look for com.example.app.widgets. The extension is then
+    // found in that app's PlugIns by its identifier, and its own executable is the one read.
+    // Without this an update would sign it with a generated group instead of the one its saved
+    // items belong to.
+    if (!bundle.length) {
+      NSDictionary *containerInfo = appDir.length ? bundleInfo(appDir, cache) : nil;
+      NSString *containerId = containerInfo[@"CFBundleIdentifier"];
+      if ([containerId isKindOfClass:NSString.class] && containerId.length) {
+        LSApplicationProxy *container =
+            [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:containerId];
+        NSString *containerPath = container.bundleURL.path;
+        NSString *plugins = [containerPath stringByAppendingPathComponent:@"PlugIns"];
+        NSFileManager *files = NSFileManager.defaultManager;
+        for (NSString *entry in [files contentsOfDirectoryAtPath:plugins error:NULL]) {
+          NSString *candidate = [plugins stringByAppendingPathComponent:entry];
+          NSDictionary *candidateInfo = bundleInfo(candidate, cache);
+          if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+        }
+      }
+    }
+    // An extension is registered under its containing application, and that application need not
+    // be registered in LaunchServices either: the payload's own app bundle names it, and that app's
+    // container is where the installed extension is looked for when LaunchServices knows neither.
+    NSDictionary *ownerInfo = (isAppex && appDir.length) ? bundleInfo(appDir, cache) : nil;
+    id ownerName = ownerInfo[@"CFBundleIdentifier"];
+    NSString *ownerId = [ownerName isKindOfClass:NSString.class] ? ownerName : nil;
+    if (idroid_installed_look_in_owner(isAppex ? 1 : 0, bundle.length ? 1 : 0,
+                                       ownerId.length ? 1 : 0)) {
+      BOOL ownerExisted = NO;
+      NSURL *ownerURL = [[NSClassFromString(@"MCMAppContainer") containerWithIdentifier:ownerId
+                                                                      createIfNecessary:NO
+                                                                                 existed:&ownerExisted
+                                                                                   error:nil] url];
+      if (ownerExisted && ownerURL.path.length) {
+        NSFileManager *files = NSFileManager.defaultManager;
+        for (NSString *file in [files contentsOfDirectoryAtPath:ownerURL.path error:NULL]) {
+          if (![file.pathExtension isEqualToString:@"app"]) continue;
+          NSString *plugins = [[ownerURL.path stringByAppendingPathComponent:file]
+              stringByAppendingPathComponent:@"PlugIns"];
+          for (NSString *ext in [files contentsOfDirectoryAtPath:plugins error:NULL]) {
+            if (![ext.pathExtension isEqualToString:@"appex"]) continue;
+            NSString *candidate = [plugins stringByAppendingPathComponent:ext];
+            NSDictionary *candidateInfo = bundleInfo(candidate, cache);
+            if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+          }
+          if (bundle.length) break;
+        }
+      }
+    }
+    if (!bundle.length && isApp) {
+      // An app can be installed without a LaunchServices registration: the replacement
+      // transaction finds it in its bundle container, so the previous copy is looked for there
+      // too. One that is there and cannot be named is not a fresh install, and signing it with a
+      // generated group would leave the items in its old group out of reach.
+      BOOL existed = NO;
+      NSURL *containerURL = [[NSClassFromString(@"MCMAppContainer") containerWithIdentifier:ident
+                                                                          createIfNecessary:NO
+                                                                                     existed:&existed
+                                                                                       error:nil] url];
+      struct idroid_installed_facts facts = {0, 0, 0, 0};
+      if (existed && containerURL.path.length) {
+        facts.container_existed = 1;
+        NSFileManager *files = NSFileManager.defaultManager;
+        NSArray* contents = [files contentsOfDirectoryAtPath:containerURL.path error:NULL];
+        facts.container_listed = contents != nil ? 1 : 0;
+        for (NSString *file in contents) {
+          if (![file.pathExtension isEqualToString:@"app"]) continue;
+          ++facts.bundles;
+          NSString *candidate = [containerURL.path stringByAppendingPathComponent:file];
+          NSDictionary *candidateInfo = bundleInfo(candidate, cache);
+          if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) {
+            if (++facts.matching == 1) bundle = candidate;
+          }
+        }
+      }
+      // A container that was looked in and holds no bundle is not an installed copy: an install
+      // that failed part way leaves its container behind, and the retry is a fresh install. Every
+      // other answer is the one the installer gave before (install_choice.h).
+      if (idroid_installed_choose(&facts) == IDROID_INSTALLED_REFUSE) return ADHOC_SIGN_ERROR;
+    }
+    NSDictionary *installedInfo = bundle.length ? bundleInfo(bundle, cache) : nil;
+    id installedExe = installedInfo[@"CFBundleExecutable"];
+    if ([installedExe isKindOfClass:NSString.class] && [installedExe length])
+      installedExePath = [bundle stringByAppendingPathComponent:installedExe];
+  }
+  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign,
+                                replace};
   uint8_t *xml = NULL, *der = NULL;
-  if (main && !adhoc_app_entitlements(kSideloadTeam, ident.UTF8String, &xml, &sign.ents_xml_len, &der,
-                                      &sign.ents_der_len))
+  // One call: the installer's set, the keychain groups the installed copy carries, and the shared
+  // application group the replacement carries over.
+  if (main && !adhoc_update_entitlements(kSideloadTeam, ident.UTF8String,
+                                         installedExePath.length ? installedExePath.fileSystemRepresentation : NULL,
+                                         NULL, cloudkit, siri, &xml, &sign.ents_xml_len, &der,
+                                         &sign.ents_der_len))
     return ADHOC_SIGN_ERROR;
   sign.ents_xml = xml;
   sign.ents_der = der;
   enum AdhocSignResult result = adhoc_sign_file_info(path.fileSystemRepresentation, &sign);
   free(xml);
   free(der);
+  // A main executable left as it was shipped is an install that did not happen: the app would
+  // keep the entitlements it declared for itself.
+  if (sign.replace_entitlements && result == ADHOC_SIGN_SKIPPED) result = ADHOC_SIGN_ERROR;
   if (main && result == ADHOC_SIGN_SIGNED)
-    NSLog(@"%@: signed with the keychain access group %s.%@", path.lastPathComponent, kSideloadTeam, ident);
+    NSLog(@"%@: signed with the keychain access group %s.%@%@", path.lastPathComponent, kSideloadTeam, ident,
+          cloudkit ? (siri ? @" and CloudKit and Siri entitlements" : @" and CloudKit entitlements")
+                  : (siri ? @" and Siri entitlements" : @""));
   return result;
 }
 
@@ -594,11 +850,14 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   // kernel/bsd.cpp's folder_provider() and GuestFiles.differs() compare the bundled Assistant's
   // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
   BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
+  AdhocFrameworkScan sharedFwScan = {NULL, 0, 0};
+  BOOL sharedFwScanned = NO;
   for (NSString* rel in entries) {
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
-      chmod(full.fileSystemRepresentation, 0755);
-      enum AdhocSignResult sr = signBinary(full, infoCache, allowResign);
+      makeExecutable(full);
+      enum AdhocSignResult sr =
+          signBinary(full, infoCache, allowResign, app, entries, &sharedFwScan, &sharedFwScanned);
       if (sr == ADHOC_SIGN_SIGNED) {
         ++signedCount;
       } else if (sr == ADHOC_SIGN_ERROR) {
@@ -608,6 +867,7 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
       }
     }
   }
+  adhoc_fw_scan_free(&sharedFwScan);
   if (signError) return signError;
   if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u unsigned Mach-O binaries", bundleID, signedCount);
 
@@ -679,7 +939,7 @@ static void registerJBApps(void) {
         return b;
       },
       ^enum AdhocSignResult(NSString* binaryPath, NSMutableDictionary<NSString*, id>* infoCache) {
-        return signBinary(binaryPath, infoCache, NO);
+        return signBinary(binaryPath, infoCache, NO, nil, nil, NULL, NULL);
       },
       rebuildRegistration,
       ^BOOL(NSString* bundleID, NSString* expectedPath, NSDictionary* info) {
@@ -759,7 +1019,12 @@ static void scan(void) {
       if (claimInstall(drop, entry)) processClaim(entry, blocked);
     }
   }
+#ifdef IDROID_HOST_BRIDGE_EMBEDDED
+  // Bootstrap apps are registered in-place by GuestIrisinInstaller / IcliKit; do not copy them.
+  (void)registerJBApps;
+#else
   registerJBApps();
+#endif
 }
 
 // The stock manager on 24B156 connects to bluetoothd asynchronously. Only
@@ -806,7 +1071,7 @@ static void turnOffGuestBluetooth(void) {
   });
 }
 
-// Only fixed actions and Settings pages are accepted.
+// Only fixed actions are accepted.
 static void runAction(char command) {
   if (command == 'B') { turnOffGuestBluetooth(); return; }
   if (command == 'D') { checkNetwork(); return; }
@@ -828,42 +1093,14 @@ static void runAction(char command) {
   }
   if (command == 'C' || command == 'N') {
     // SpringBoard presents these in the current interface orientation, without touching the app.
+    // Its answer is NO also when it does, so there is nothing to tell the user by it.
     IDroidAXServer *server = axSpringBoardServer();
-    BOOL ok = command == 'C'
-        ? ([server respondsToSelector:@selector(showControlCenter:)] && [server showControlCenter:YES])
-        : ([server respondsToSelector:@selector(showNotificationCenter:)] && [server showNotificationCenter:YES]);
-    if (!ok) alert(@"Guest quick actions", @"SpringBoard could not open the requested center.");
-    return;
-  }
-  if (command=='E') {
-    void *ax=dlopen("/usr/lib/libAccessibility.dylib",RTLD_LAZY);
-    void (*enable)(Boolean)=ax?dlsym(ax,"_AXSAssistiveTouchSetEnabled"):NULL;
-    if (enable) {
-      CFStringRef domain=CFSTR("com.apple.Accessibility"), user=CFSTR("mobile");
-      for (NSString *key in @[@"AssistiveTouchEnabled", @"AssistiveTouchUIEnabled"])
-        CFPreferencesSetValue((__bridge CFStringRef)key,kCFBooleanTrue,domain,user,kCFPreferencesAnyHost);
-      CFPreferencesSynchronize(domain,user,kCFPreferencesAnyHost);
-      enable(true);
-      void (*enableUI)(Boolean)=dlsym(ax,"_AXSAssistiveTouchSetUIEnabled");
-      if(enableUI) enableUI(true);
-      CFStringRef *changed=(CFStringRef*)dlsym(ax,"kAXSAssistiveTouchEnabledNotification");
-      if(changed && *changed) CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),*changed,NULL,NULL,true);
-      return;
-    }
-    command='A';
-  }
-  NSString *page = command=='W' ? @"WIFI" : command=='L' ? @"Privacy&path=LOCATION" : command=='A' ? @"ACCESSIBILITY&path=TOUCH_REACHABILITY_TITLE/AIR_TOUCH_TITLE" : nil;
-  if (!page) return;
-  NSURL *url = [NSURL URLWithString:[@"prefs:root=" stringByAppendingString:page]];
-  dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
-  LSApplicationWorkspace *ws=[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-  BOOL ok=[ws respondsToSelector:@selector(openSensitiveURL:withOptions:)] && [ws openSensitiveURL:url withOptions:@{}];
-  if(!ok) {
-    void *framework=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",RTLD_LAZY);
-    Boolean (*openSettingsURL)(CFURLRef,Boolean)=framework?dlsym(framework,"SBSOpenSensitiveURLAndUnlock"):NULL;
-    if(openSettingsURL) {
-      openSettingsURL((__bridge CFURLRef)url, false);
-    }
+    if (command == 'C' && [server respondsToSelector:@selector(showControlCenter:)])
+      [server showControlCenter:YES];
+    else if (command == 'N' && [server respondsToSelector:@selector(showNotificationCenter:)])
+      [server showNotificationCenter:YES];
+    else
+      NSLog(@"SpringBoard has no call for the center %c", command);
   }
 }
 
@@ -952,7 +1189,7 @@ static void prepareBootstrap(void) {
             NULL,
         };
         pid_t pid = -1;
-        int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, envp);
+        int rc = pkgSpawn(&pid, argv[0], NULL, 0, argv, envp);
         if (rc == 0) {
           int status = 0;
           while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -967,6 +1204,58 @@ static void prepareBootstrap(void) {
   });
 }
 
+#ifdef IDROID_HOST_BRIDGE_EMBEDDED
+int idroid_orientation_helper_main(const char *what) {
+  @autoreleasepool { return orientationLockHelper(what); }
+}
+
+void idroid_host_bridge_start(void) {
+  (void)prepareBootstrap;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    @autoreleasepool {
+      // The app removes the marker before boot, but not on a daemon restart.
+      gBootOrientationPending = access(kHomeReady, F_OK) != 0 && errno == ENOENT;
+      watchControls();
+      watchOrientationLock();
+      watchHome();  // first: SpringBoard may finish while the inbox is scanned
+      dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
+      [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
+      NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
+      struct stat st;
+      if (lstat(wake.fileSystemRepresentation, &st) != 0 || !S_ISFIFO(st.st_mode)) {
+        unlink(wake.fileSystemRepresentation);
+        mkfifo(wake.fileSystemRepresentation, 0666);
+      }
+      int fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
+      if (fd < 0) NSLog(@"%@: %s; looking every 10 s", wake, strerror(errno));
+      while (true) {
+        scan();
+        char buf[64];
+        if (fd < 0) sleep(10);
+        else {
+          ssize_t n = read(fd, buf, sizeof buf);
+          if (n < 0 && errno != EINTR) {
+            close(fd);
+            sleep(1);
+            fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
+            continue;
+          }
+          for (ssize_t i = 0; i < n; ++i) @autoreleasepool {
+            if (buf[i] == 'U') {
+              if (!removeHelper(@"dev.idroid.install", @"Install.app"))
+                alert(@"iDroid", @"Could not uninstall the assistant.");
+            } else if (buf[i] == 'C') {
+              openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+            } else if (buf[i] == 'c') {
+              restoreClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+            }
+          }
+        }
+      }
+    }
+  });
+}
+#else
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], kOrientationHelper) == 0) {
     @autoreleasepool { return orientationLockHelper(argv[2]); }
@@ -1013,3 +1302,4 @@ int main(int argc, char **argv) {
     }
   }
 }
+#endif

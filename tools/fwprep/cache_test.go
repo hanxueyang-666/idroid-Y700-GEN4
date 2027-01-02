@@ -63,18 +63,20 @@ func TestHostOptions(t *testing.T) {
 		ldar    bool
 		noPauth bool
 		noLse2  bool
+		noLse   bool
 	}{
-		{"Android without RCpc, PAuth or LSE2", "android", "arm64", hw(), true, true, true},
-		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false},
-		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapUSCAT), true, false, false},
-		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT), false, true, false},
-		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false, true},
-		{"Linux without RCpc, PAuth or LSE2", "linux", "arm64", hw(), true, true, true},
-		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false},
-		{"not arm64", "android", "386", hw(), false, false, false},
+		{"Android without RCpc, PAuth, LSE2 or LSE", "android", "arm64", hw(), true, true, true, true},
+		{"Android with all", "android", "arm64", hw(hwcapATOMICS, hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapATOMICS, hwcapPACA, hwcapUSCAT), true, false, false, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapATOMICS, hwcapLRCPC, hwcapUSCAT), false, true, false, false},
+		{"Android without LSE2", "android", "arm64", hw(hwcapATOMICS, hwcapLRCPC, hwcapPACA), false, false, true, false},
+		{"Android with LSE alone", "android", "arm64", hw(hwcapATOMICS), true, true, true, false},
+		{"Linux without RCpc, PAuth, LSE2 or LSE", "linux", "arm64", hw(), true, true, true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false, false},
+		{"not arm64", "android", "386", hw(), false, false, false, false},
 	} {
 		got := hostOptions(c.goos, c.goarch, c.hwcap)
-		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2}); got != want {
+		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2, NoLse: c.noLse}); got != want {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, want)
 		}
 	}
@@ -367,6 +369,44 @@ func TestPlainLdapr(t *testing.T) {
 	} {
 		if got := plainLdapr(c.in); got != c.want {
 			t.Errorf("%s: %#08x -> %#08x, want %#08x", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+// An OTA's cache is prepared for the device the options name, not for this machine.
+func TestOTACacheTakesTheOptions(t *testing.T) {
+	le := binary.LittleEndian
+	for _, o := range []Options{{}, {Ldar: true}} {
+		b, m := pauthImage("/usr/lib/libexample.dylib")
+		copy(b, "dyld_v1  arm64e")
+		le.PutUint32(b[0x10:], 0x200)
+		le.PutUint32(b[0x14:], 1)
+		le.PutUint64(b[0x200:], m.addr)
+		le.PutUint64(b[0x208:], m.size)
+		le.PutUint64(b[0x210:], m.foff)
+		le.PutUint32(b[0x21c:], m.initp)
+		le.PutUint32(b[m.foff+0x1004:], 0xF8BFC020) // ldapr x0, [x1]
+		root := t.TempDir()
+		path := filepath.Join(root, iosCacheDir, "dyld_shared_cache_arm64e")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := otaInstallOptions(root, o).afterWrite(path); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := uint32(0xF8BFC020)
+		if o.Ldar {
+			want = 0xC8DFFC20
+		}
+		if w := le.Uint32(got[m.foff+0x1004:]); w != want {
+			t.Fatalf("%+v: %#x, want %#x", o, w, want)
 		}
 	}
 }
@@ -932,6 +972,82 @@ func TestMacVibrantTextUpgrade(t *testing.T) {
 				t.Errorf("the data repairs ran again: %v", err)
 			}
 		})
+	}
+}
+
+func TestMacHardwareCursorUpgrade(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	const nop = 0xD503201F
+	digest := sha256.Sum256(le.AppendUint32(nil, nop))
+	nopSum := hex.EncodeToString(digest[:])
+
+	sites := []struct {
+		addr uint64
+		want uint32
+	}{
+		{0x18E0C8A64, 0xD2E81008},
+		{0x18E0B55EC, 0x52804008},
+		{0x18E0B5600, 0x52804008},
+	}
+	for _, s := range sites {
+		i := slices.IndexFunc(macCodePatches, func(p codePatch) bool { return p.addr == s.addr })
+		if i < 0 {
+			t.Fatalf("missing macCodePatches entry for %#x", s.addr)
+		}
+		origSum := macCodePatches[i].sum
+		defer func(idx int, sum string) { macCodePatches[idx].sum = sum }(i, origSum)
+		macCodePatches[i].sum = nopSum
+	}
+
+	root, index, _ := macIconRetryFixture(t)
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	if err := os.WriteFile(stamp, []byte("mac-7\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(root, "System/Library/dyld/dyld_shared_cache_arm64e")
+	const mapAddr = 0x18E0B5000
+	const mapSize = 0x15000
+	const mapOff = 0x1000
+	b := make([]byte, mapOff+mapSize)
+	orig, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(b, orig[:0x1000])
+	le.PutUint64(b[0x100:], mapAddr)
+	le.PutUint64(b[0x108:], mapSize)
+	le.PutUint64(b[0x110:], mapOff)
+	for _, s := range sites {
+		le.PutUint32(b[mapOff+(s.addr-mapAddr):], nop)
+	}
+	if err := os.WriteFile(cache, b, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacCachePatches(root); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sites {
+		if w := le.Uint32(got[mapOff+(s.addr-mapAddr):]); w != s.want {
+			t.Fatalf("site %#x = %#08x, want %#08x", s.addr, w, s.want)
+		}
+	}
+	if st, err := os.ReadFile(stamp); err != nil || string(st) != macCachePatchVersion {
+		t.Fatalf("stamp = %q (%v), want %q", st, err, macCachePatchVersion)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Users")); !os.IsNotExist(err) {
+		t.Errorf("data repairs should not re-run on upgrade from mac-7")
+	}
+	if _, err := os.Stat(index); err != nil {
+		t.Errorf("non-pending store.index should be preserved on upgrade from mac-7: %v", err)
+	}
+	if err := refreshMacCachePatches(root); err != nil {
+		t.Fatalf("second refreshMacCachePatches at %q should be a no-op: %v", macCachePatchVersion, err)
 	}
 }
 
@@ -1625,5 +1741,116 @@ func TestMacHFPDelay(t *testing.T) {
 			t.Fatalf("matched modified offset %d", i)
 		}
 		text[i] ^= 1
+	}
+}
+
+// The stamps are flushed as they are written, so what they stand for has to be flushed first: a
+// phone that restarts right after must not keep the stamp and lose the changed instructions.
+func TestCacheFlushedBeforeStamp(t *testing.T) {
+	const patched = 0x1846BA540 // CAMetalContextCreate's: the words of the firmware are not checked
+	const text, foff, size = patched &^ 0xFFFF, 0x4000, 0x20000
+	const pacgaInsn, udfInsn = 0x9AC23020, 0x8820
+	flush := syncCache
+	defer func() { syncCache = flush }()
+	differ := func() []coreCode { return []coreCode{{0, 1 << 32, false}, {1, 2 << 32, false}} }
+	for _, c := range []struct {
+		name, product, dir, stamp, version string
+		refresh                            func(string) error
+		done                               func(b []byte) bool
+	}{
+		{"code patches", "iPhone OS", "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+			"cache-patches.version", phoneCachePatchVersion, refreshCachePatches,
+			func(b []byte) bool { return le.Uint32(b[foff+patched-text:]) == 0xD2800000 }},
+		{"macOS code patches", "macOS", "System/Library/dyld",
+			"cache-patches.version", macCachePatchVersion, refreshMacCachePatches,
+			func(b []byte) bool { return le.Uint32(b[foff+patched-text:]) == 0xD2800000 }},
+		{"PACGA", "iPhone OS", "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+			"soft-pacga.version", softPacgaVersion, func(root string) error { return refreshSoftPacga(root, differ) },
+			func(b []byte) bool { return le.Uint32(b[0x1000+foff:]) == udfInsn }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, c.dir)
+			state := filepath.Join(root, "System/Library/Caches/idroid")
+			for _, d := range []string{dir, state, filepath.Join(root, "System/Library/CoreServices")} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writePlist(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"),
+				map[string]any{"ProductName": c.product}); err != nil {
+				t.Fatal(err)
+			}
+			b := make([]byte, foff+size)
+			base := uint64(text)
+			if c.name == "PACGA" {
+				var m mapping
+				b, m = pauthImage(pacgaImages[0])
+				base = m.addr
+				le.PutUint32(b[m.foff+0x1000:], pacgaInsn)
+				if m.foff != foff {
+					t.Fatalf("the image is at %#x", m.foff)
+				}
+				le.PutUint32(b[0x1C0:], 0x300)
+				le.PutUint32(b[0x1C4:], 1)
+				le.PutUint64(b[0x300:], m.addr)
+				le.PutUint32(b[0x318:], 0x400)
+				copy(b[0x400:], pacgaImages[0]+"\x00")
+			}
+			copy(b, "dyld_v1  arm64e")
+			le.PutUint32(b[0x10:], 0x200)
+			le.PutUint32(b[0x14:], 1)
+			le.PutUint64(b[0x200:], base)
+			le.PutUint64(b[0x208:], uint64(len(b)-foff))
+			le.PutUint64(b[0x210:], foff)
+			le.PutUint32(b[0x218:], 5)
+			le.PutUint32(b[0x21C:], 5)
+			main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+			if err := os.WriteFile(main, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stamp := filepath.Join(state, c.stamp)
+			// mac-6: code patches alone are behind, not the data repairs.
+			if err := os.WriteFile(stamp, []byte("mac-6\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			flushes := 0
+			syncCache = func(d string) error {
+				flushes++
+				b, err := os.ReadFile(main)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if d != dir || !c.done(b) {
+					t.Errorf("flushed %s before it was changed", d)
+				}
+				if s, _ := os.ReadFile(stamp); string(s) == c.version {
+					t.Error("stamped before the flush")
+				}
+				if flushes > 1 {
+					return flush(d)
+				}
+				// The first cannot read the directory.
+				if err := os.Rename(d, d+".away"); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Rename(d+".away", d)
+				return flush(d)
+			}
+			if err := c.refresh(root); err == nil {
+				t.Error("a cache that could not be flushed is not reported")
+			}
+			if s, _ := os.ReadFile(stamp); string(s) == c.version {
+				t.Error("stamped though the flush failed")
+			}
+			for range 2 { // the second finds the stamp
+				if err := c.refresh(root); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if s, _ := os.ReadFile(stamp); string(s) != c.version || flushes != 2 {
+				t.Errorf("stamp %q after %d flushes", s, flushes)
+			}
+		})
 	}
 }

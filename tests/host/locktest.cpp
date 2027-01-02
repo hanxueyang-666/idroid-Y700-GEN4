@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <thread>
 
 #include <sys/mman.h>
 
@@ -27,11 +29,58 @@
 #include "../../kernel/lock.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/signals.h"
 #include "../../kernel/vm.h"
 
 static std::atomic<int> g_recoveries{0};
+static bool vision_guest;
+namespace idroid::identity { bool vision() { return vision_guest; } }
+
+// Set in one process of a test: its SIGCONT to another process, or its SIGSTOP to itself, comes
+// this much later than it decided on it, or it stops when it has just chosen the entry for an
+// owner's stop or is about to send its SIGCONT. (Link with --wrap=kill,--wrap=syscall,--wrap=clock_gettime.)
+static useconds_t g_late_continue_us, g_late_stop_us;
+static bool g_stop_at_continue;
+static std::atomic<bool>* g_stop_begun;  // set when that SIGSTOP is about to wait
+extern "C" int __real_kill(pid_t, int);
+extern "C" int __wrap_kill(pid_t pid, int sig) {
+  if (sig == SIGCONT && g_late_continue_us) usleep(g_late_continue_us);
+  if (sig == SIGCONT && g_stop_at_continue) {
+    g_stop_at_continue = false;
+    raise(SIGSTOP);
+  }
+  return __real_kill(pid, sig);
+}
+extern "C" long __real_syscall(long, ...);
+extern "C" long __wrap_syscall(long n, ...) {
+  long a[6];
+  va_list ap;
+  va_start(ap, n);
+  for (long& v : a) v = va_arg(ap, long);
+  va_end(ap);
+  if (n == SYS_tgkill && a[2] == SIGSTOP && g_late_stop_us) {
+    g_stop_begun->store(true);
+    usleep(g_late_stop_us);
+  }
+  return __real_syscall(n, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+
+static bool g_stop_at_choice;
+extern "C" int __real_clock_gettime(clockid_t, timespec*);
+extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* t) {
+  // The first time that a thread with the turn and every signal blocked asks for is the entry's.
+  sigset_t set;
+  if (g_stop_at_choice && !sigprocmask(SIG_BLOCK, nullptr, &set) && sigismember(&set, SIGTERM)) {
+    g_stop_at_choice = false;
+    raise(SIGSTOP);
+  }
+  return __real_clock_gettime(clock, t);
+}
 
 namespace idroid {
+bool thread_ending() { return false; }
+ThreadHost* current_thread() { return nullptr; }
+bool guest_signal_has_pending(ThreadHost*) { return false; }
 void logf(const char* fmt, ...) {
   if (fmt && strstr(fmt, "recovered a lock")) g_recoveries.fetch_add(1, std::memory_order_relaxed);
   va_list ap;
@@ -49,6 +98,7 @@ void logf(const char* fmt, ...) {
   abort();
 }
 namespace trap {
+void note_description_lock(int) {}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
   iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
@@ -68,6 +118,8 @@ struct Shared {
   shm::Lock lock;
   uint64_t counter;
   std::atomic<uint32_t> held;
+  shm::Lock lock2, lock3, lock4;
+  std::atomic<bool> continued, let_go, stop_begun;  // stopped_owner
 };
 
 static double now() {
@@ -350,6 +402,223 @@ static void test_kernel_lock_errno(int& failures) {
   if (!ok) failures++;
 }
 
+// Owners stopped with a lock held (Ctrl-Z, a guest's SIGSTOP): who wants the lock gets it, the
+// owner is stopped again as soon as it holds none, and a guest's SIGCONT (fg) ends that.
+static char state_of(pid_t p) {
+  char path[40], line[256] = "";
+  snprintf(path, sizeof path, "/proc/%d/stat", p);
+  if (FILE* f = fopen(path, "r")) {
+    (void)!fgets(line, sizeof line, f);
+    fclose(f);
+  }
+  const char* paren = strrchr(line, ')');
+  return paren ? paren[2] : '?';
+}
+
+static bool becomes_stopped(pid_t p) {
+  for (int i = 0; i < 2000 && state_of(p) != 'T'; ++i) usleep(1000);
+  return state_of(p) == 'T';
+}
+
+static bool set_soon(const std::atomic<bool>& flag) {
+  for (int i = 0; i < 5000 && !flag.load(); ++i) usleep(1000);
+  return flag.load();
+}
+
+// A process that stops itself with s->lock and s->lock2 (`other`: lock3 and lock4) held; 0 if
+// there is none. Continued, it says so, and with `wait` lets go only when told to.
+static pid_t stopped_owner(Shared* s, bool wait, useconds_t late_stop_us = 0, bool other = false) {
+  s->continued.store(false);
+  s->let_go.store(!wait);
+  s->stop_begun.store(false);
+  const pid_t p = fork();
+  if (p == 0) {
+    g_late_stop_us = late_stop_us;
+    g_stop_begun = &s->stop_begun;
+    {
+      shm::Hold h(other ? s->lock3 : s->lock);
+      shm::Hold h2(other ? s->lock4 : s->lock2);
+      raise(SIGSTOP);
+      s->continued.store(true);
+      while (!s->let_go.load()) usleep(1000);
+    }
+    for (;;) pause();
+  }
+  if (p < 0) {
+    perror("stopped owner: fork");
+    return 0;
+  }
+  int st = 0;
+  if (waitpid(p, &st, WUNTRACED) == p && WIFSTOPPED(st)) return p;
+  fprintf(stderr, "stopped owner: status %#x\n", st);
+  kill(p, SIGKILL);
+  waitpid(p, nullptr, 0);
+  return 0;
+}
+
+// A process that takes `lock` once; -1 if there is none.
+static pid_t locker(shm::Lock& lock, useconds_t late_continue_us = 0) {
+  const pid_t p = fork();
+  if (p != 0) return p;
+  g_late_continue_us = late_continue_us;
+  { shm::Hold h(lock); }
+  _exit(0);
+}
+
+// Did all of these processes end within five seconds? None is left.
+static bool all_end(pid_t* ps, int n) {
+  int ended = 0;
+  for (const double t = now(); now() - t < 5 && ended < n; usleep(1000))
+    for (int i = 0; i < n; ++i)
+      if (ps[i] > 0 && waitpid(ps[i], nullptr, WNOHANG) == ps[i]) ps[i] = 0, ++ended;
+  for (int i = 0; i < n; ++i)
+    if (ps[i] > 0) kill(ps[i], SIGKILL), waitpid(ps[i], nullptr, 0);
+  return ended == n;
+}
+
+static void end(pid_t p) {
+  kill(p, SIGKILL);
+  waitpid(p, nullptr, 0);
+}
+
+static void test_stopped_owners(Shared* s, int& failures) {
+  fflush(stdout);
+  // Eight want the lock. The first of them is a shell that continues the job: the owner then
+  // stays running, whatever the other seven do.
+  int rounds = 0;
+  for (; rounds < 3; ++rounds) {
+    s->counter = 0;
+    s->held.store(0);
+    const pid_t p = stopped_owner(s, false);
+    if (!p) break;
+    pid_t lockers[8];
+    for (pid_t& l : lockers) {
+      if ((l = fork()) != 0) continue;
+      while (!s->held.load()) {}
+      {
+        shm::Hold h(s->lock);
+        if (s->counter++ == 0) {
+          // (Its SIGSTOP is on its way when the lock is free.)
+          if (!becomes_stopped(p)) s->counter = 100;
+          usleep(20 * 1000);
+          shm::continue_process(p);
+        }
+      }
+      _exit(0);
+    }
+    usleep(20 * 1000);
+    s->held.store(1);
+    const bool in = all_end(lockers, 8);
+    usleep(20 * 1000);
+    const char state = state_of(p);
+    end(p);
+    if (!in || s->counter != 8 || state == 'T') {
+      fprintf(stderr, "stopped owner, round %d: counter %llu of 8 (100 and more: the owner was not stopped again), state %c after SIGCONT\n",
+              rounds, (unsigned long long)s->counter, state);
+      break;
+    }
+  }
+  printf("stopped owners: %d of 3 rounds\n", rounds);
+  failures += rounds != 3;
+
+  // The shell's SIGCONT comes while the owner runs only to let go of its locks, or when it has
+  // just decided to stop itself again. It is for good.
+  for (const bool late : {false, true}) {
+    bool ok = false;
+    if (const pid_t p = stopped_owner(s, !late, late ? 200 * 1000 : 0)) {
+      pid_t l = locker(s->lock);
+      const bool there = set_soon(late ? s->stop_begun : s->continued);
+      const int r = there ? shm::continue_process(p) : -1;
+      s->let_go.store(true);
+      const bool in = all_end(&l, 1);
+      usleep(300 * 1000);
+      const char state = state_of(p);
+      ok = there && r == 0 && in && state != 'T' && state != '?';
+      if (!ok) fprintf(stderr, "SIGCONT to an owner: there %d, result %d, locker %d, state %c\n", there, r, in, state);
+      end(p);
+    }
+    printf("SIGCONT %s: %s\n", late ? "just before the owner stops itself" : "while the owner holds the lock", ok ? "ok" : "FAILED");
+    failures += !ok;
+  }
+
+  // Two want locks of one owner, and the first one's SIGCONT is late. The owner stays stopped
+  // after both have been in.
+  for (const bool two_locks : {true, false}) {
+    bool ok = false;
+    if (const pid_t p = stopped_owner(s, false)) {
+      pid_t lockers[2];
+      lockers[0] = locker(two_locks ? s->lock2 : s->lock, 500 * 1000);
+      usleep(50 * 1000);
+      lockers[1] = locker(s->lock);
+      const bool in = all_end(lockers, 2);
+      const bool stopped = becomes_stopped(p);
+      usleep(700 * 1000);
+      const char state = state_of(p);
+      ok = in && stopped && state == 'T';
+      if (!ok) fprintf(stderr, "late SIGCONT: lockers %d, stopped again %d, state %c\n", in, stopped, state);
+      // (And fg still continues it.)
+      if (ok && (shm::continue_process(p) != 0 || (usleep(50 * 1000), state_of(p)) == 'T')) ok = false;
+      end(p);
+    }
+    printf("a late SIGCONT, %s: %s\n", two_locks ? "two locks" : "one lock", ok ? "ok" : "FAILED");
+    failures += !ok;
+  }
+
+  // Two owners, a waiter for each. The first waiter is stopped when it has chosen the entry for
+  // its owner's stop, and the second takes the turn and the same entry. The first one then leaves
+  // that entry alone: both owners are stopped again, until their SIGCONT.
+  bool ok = false;
+  const pid_t p = stopped_owner(s, true), q = p ? stopped_owner(s, true, 0, true) : 0;
+  if (q) {
+    pid_t lockers[2];
+    g_stop_at_choice = true;
+    lockers[0] = locker(s->lock);
+    g_stop_at_choice = false;
+    const bool chosen = lockers[0] > 0 && becomes_stopped(lockers[0]);
+    lockers[1] = locker(s->lock3);
+    const bool there = set_soon(s->continued);
+    if (lockers[0] > 0) kill(lockers[0], SIGCONT);
+    usleep(50 * 1000);
+    s->let_go.store(true);
+    const bool in = all_end(lockers, 2);
+    const bool p_stops = becomes_stopped(p), q_stops = becomes_stopped(q);
+    ok = chosen && there && in && p_stops && q_stops;
+    if (!ok)
+      fprintf(stderr, "a turn taken: chosen %d, other owner continued %d, lockers %d, stopped again %d %d\n",
+              chosen, there, in, p_stops, q_stops);
+    for (const pid_t o : {p, q})
+      if (ok && (shm::continue_process(o) != 0 || (usleep(50 * 1000), state_of(o)) == 'T')) ok = false;
+  }
+  if (p) end(p);
+  if (q) end(q);
+  printf("a turn taken before the stop is recorded: %s\n", ok ? "ok" : "FAILED");
+  failures += !ok;
+
+  // The shell is stopped just before its SIGCONT, and a waiter takes the turn. The SIGCONT then
+  // comes when the owner is about to stop itself for that waiter: still for good.
+  ok = false;
+  if (const pid_t o = stopped_owner(s, false, 300 * 1000)) {
+    const pid_t shell = fork();
+    if (shell == 0) {
+      g_stop_at_continue = true;
+      _exit(shm::continue_process(o) != 0);
+    }
+    pid_t both[2] = {shell, 0};
+    const bool held = shell > 0 && becomes_stopped(shell);
+    both[1] = locker(s->lock);
+    const bool there = set_soon(s->stop_begun);
+    if (shell > 0) kill(shell, SIGCONT);
+    const bool in = all_end(both, 2);
+    usleep(500 * 1000);
+    const char state = state_of(o);
+    ok = held && there && in && state != 'T' && state != '?';
+    if (!ok) fprintf(stderr, "a turn taken from the shell: held %d, there %d, ended %d, state %c\n", held, there, in, state);
+    end(o);
+  }
+  printf("a turn taken before the shell's SIGCONT: %s\n", ok ? "ok" : "FAILED");
+  failures += !ok;
+}
+
 int main() {
   shm::init();
   Shared* s = shm::make<Shared>();
@@ -414,6 +683,8 @@ int main() {
   printf("after the owner is killed: %llu of 3 lockers got in, %.2f s\n", (unsigned long long)s->counter, now() - t);
   failures += s->counter != 3;
   waitpid(owner, nullptr, 0);
+
+  test_stopped_owners(s, failures);
 
   // 3. fcntl's advisory locks: another guest process sees a lock's type, range and
   //    its owner's guest pid, not the host process id Linux reports.
@@ -665,7 +936,7 @@ int main() {
         {image, 33, -1}, {aerial, 33, -1}, {image, 11, 0}, {aerial, 11, 0},
         {photosPoster, 33, -1}, {photosPoster, 14, -1}, {photosPoster, 11, 0},
         {share, 11, 0},  {folder, 11, 0}, {webkit, 11, -1}, {daemon, 11, -1},
-        {webkit, 8, 1},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
+        {webkit, 8, 2},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
     };
     for (const auto& c : cases) {
       int got = proc::shed_tier(c.path, c.pct, small);
@@ -674,8 +945,38 @@ int main() {
         failures++;
       }
     }
-    // A 16 GB host still keeps WebKit until 6%.
-    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
+    // The host's own choice, where it runs out first: never what iOS cannot run without, and a
+    // suspended app before the one in use.
+    const int order[] = {
+        proc::oom_score_adj("/sbin/launchd", false),
+        proc::oom_score_adj(app, false),
+        proc::oom_score_adj(daemon, false),
+        proc::oom_score_adj(widget, false),
+        proc::oom_score_adj(app, true),
+    };
+    const char* ids_app =
+        "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd";
+    bool ordered = order[0] == 0 && order[4] <= 1000 && proc::oom_score_adj("", false) == 0 &&
+                   proc::oom_score_adj("/usr/libexec/backboardd", false) == 0 &&
+                   proc::oom_score_adj("/System/Library/CoreServices/SpringBoard.app/SpringBoard", true) == 0 &&
+                   proc::oom_score_adj(webkit, false) == order[1] &&
+                   proc::oom_score_adj("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/"
+                                       "com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU",
+                                       false) == order[1] &&
+                   proc::oom_score_adj("/Applications/PosterBoard.app/PosterBoard", true) == order[1] &&
+                   proc::oom_score_adj("/Applications/InputUI.app/InputUI", true) == order[1] &&
+                   proc::oom_score_adj("/Applications/Spotlight.app/Spotlight", true) == order[1] &&
+                   proc::oom_score_adj("/System/Library/CoreServices/Carousel.app/Carousel", false) == order[1] &&
+                   proc::oom_score_adj("/System/Library/CoreServices/Carousel.app/Carousel", true) == order[1] &&
+                   proc::oom_score_adj(ids_app, false) == order[2] &&
+                   proc::oom_score_adj(ids_app, true) == order[2];
+    for (size_t i = 1; i < sizeof order / sizeof *order; ++i) ordered &= order[i - 1] < order[i];
+    if (!ordered) {
+      printf("oom_score_adj: FAILED\n");
+      failures++;
+    }
+    // A 16 GB host still keeps WebKit until 6%, and behind idle non-core daemons (tier 2).
+    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 2) {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
       failures++;
     }
@@ -688,6 +989,57 @@ int main() {
           calm.shed_idle_daemons || calm.swap_budget != 0 || calm.elevated_pressure) {
         printf("swap_pressure_policy(calm): FAILED\n");
         failures++;
+      }
+      // Pre-boot host ZRAM baseline: 12 GB RAM + 12 GB ZRAM with 5.2 GB already in ZRAM before
+      // iDroid started and ~6.4 GB total used (~50% SwapFree headroom, 23% MemAvailable) must not
+      // trigger daemon shedding in foreground or background. Once physical ZRAM drops below 25%
+      // free, raw swap pressure still engages to protect against Android LMK.
+      {
+        constexpr long kBaseline = 5227712;
+        const auto fg_host_zram =
+            proc::swap_pressure_policy(11274928, 2572144, 12582908, 6175000, 0, false, 145, kBaseline);
+        const auto bg_host_zram = proc::swap_pressure_policy(11274928, 2572144, 12582908, 6175000,
+                                                             60 * kSec, false, 145, kBaseline);
+        const auto low_zram_free =
+            proc::swap_pressure_policy(11274928, 2572144, 12582908, 2500000, 0, false, 145, kBaseline);
+        if (fg_host_zram.shed_idle_daemons || fg_host_zram.elevated_pressure ||
+            bg_host_zram.shed_idle_daemons ||
+            !low_zram_free.shed_idle_daemons || !low_zram_free.elevated_pressure) {
+          printf("swap_pressure_policy(host ZRAM baseline): FAILED\n");
+          failures++;
+        }
+      }
+      // Small swap: tighten the idle window before the general swap policy can run.
+      auto tight = [](long free, long avail, int live, bool mac = false, int64_t hidden = 0) {
+        return proc::swap_pressure_policy(7504588, avail, 3752288, free, hidden, mac, live);
+      };
+      const auto near = tight(938072, 1250700, 180);
+      if (!near.expedite_idle_exit || near.shed_idle_daemons ||
+          tight(938073, 1250700, 180).expedite_idle_exit ||
+          tight(800000, 1250700, 140).expedite_idle_exit ||
+          tight(800000, 1250700, 180, true).expedite_idle_exit ||
+          tight(800000, 1250700, 180, false, kSec).expedite_idle_exit ||
+          tight(800000, 1700000, 180).expedite_idle_exit ||
+          tight(-1, 1250700, 180).expedite_idle_exit ||
+          proc::swap_pressure_policy(7504588, 1250700, 0, 0, 0, false, 180).expedite_idle_exit ||
+          proc::swap_pressure_policy(7504588, 1250700, 1024000, 5000, 0, false, 180).expedite_idle_exit ||
+          !tight(222184, 651148, 180).shed_idle_daemons) {
+        printf("swap_pressure_policy(small swap): FAILED\n");
+        failures++;
+      }
+      // Tight swap expediting must not shrink a larger <= 6.5 GiB idle-exit budget (4 -> 2).
+      {
+        proc::IdleExitPolicy low_iep{};
+        low_iep.budget = 4;
+        proc::IdleExitPolicy zero_iep{};
+        proc::SwapPressurePolicy calm_sp{};
+        if (proc::effective_idle_exit_budget(low_iep, near) != 4 ||
+            proc::effective_idle_exit_budget(zero_iep, near) != 2 ||
+            proc::effective_idle_exit_budget(low_iep, calm_sp) != 4 ||
+            proc::effective_idle_exit_budget(zero_iep, calm_sp) != 0) {
+          printf("effective_idle_exit_budget: FAILED\n");
+          failures++;
+        }
       }
       // Pudding foreground high swap: 12 GB RAM (ram_gb=11), 19% avail, 60% swap used -> keep 8
       // most-recent user apps (>=180s), at most 1 helper .app, shed clean idle daemons, tighten
@@ -737,29 +1089,44 @@ int main() {
         printf("swap_pressure_policy(severe 12GB): FAILED\n");
         failures++;
       }
-      // Scaling across RAM tiers: 6 GB (5.7M kB, ram_gb=5) vs 8 GB (7.8M kB, ram_gb=7) vs 16 GB (15.5M kB, ram_gb=15).
+      // Scaling across RAM tiers: 6 GB (5.7M kB, <= 6.5 GiB low-RAM policy) vs 8 GB (7.8M kB,
+      // ram_gb=7) vs 16 GB (15.5M kB, ram_gb=15).
       const auto fg6 = proc::swap_pressure_policy(5700000, 1500000, 6000000, 3000000, 0, false, 120);
       const auto bg6 = proc::swap_pressure_policy(5700000, 1500000, 6000000, 4000000, 35 * kSec, false, 120);
+      const auto low6 = proc::swap_pressure_policy(5585000, 880000, 4194300, 1200000, 0, false, 150);
       const auto fg8 = proc::swap_pressure_policy(7800000, 2000000, 8000000, 4000000, 0, false, 120);
       const auto bg8 = proc::swap_pressure_policy(7800000, 2000000, 8000000, 5500000, 35 * kSec, false, 120);
       const auto fg16 = proc::swap_pressure_policy(15500000, 4000000, 16000000, 8000000, 0, false, 120);
       const auto bg16 = proc::swap_pressure_policy(15500000, 4000000, 16000000, 11000000, 35 * kSec, false, 120);
-      if (fg6.keep_suspended_apps != 4 || bg6.keep_suspended_apps != 3 ||
+      if (fg6.keep_suspended_apps != 2 || fg6.keep_suspended_helpers != 0 ||
+          fg6.min_suspended_ns != 60 * kSec || !fg6.shed_idle_daemons ||
+          fg6.early_appex_limit != 4 || fg6.swap_budget != 6 ||
+          bg6.keep_suspended_apps != 2 || bg6.min_suspended_ns != 45 * kSec ||
+          low6.keep_suspended_apps != 1 || low6.min_suspended_ns != 30 * kSec ||
+          !low6.shed_idle_daemons || low6.early_appex_limit != 4 || low6.swap_budget != 6 ||
           fg8.keep_suspended_apps != 5 || bg8.keep_suspended_apps != 4 ||
           fg16.keep_suspended_apps != 11 || bg16.keep_suspended_apps != 8) {
-        printf("swap_pressure_policy(ram scaling): FAILED (6G=%d/%d 8G=%d/%d 16G=%d/%d)\n",
-               fg6.keep_suspended_apps, bg6.keep_suspended_apps,
+        printf("swap_pressure_policy(ram scaling): FAILED (6G=%d/%d/low=%d 8G=%d/%d 16G=%d/%d)\n",
+               fg6.keep_suspended_apps, bg6.keep_suspended_apps, low6.keep_suspended_apps,
                fg8.keep_suspended_apps, bg8.keep_suspended_apps,
                fg16.keep_suspended_apps, bg16.keep_suspended_apps);
         failures++;
       }
       if (!proc::is_protected_daemon("/usr/libexec/idroid-location") ||
           !proc::is_protected_daemon("/usr/libexec/idroid-cellular") ||
-          !proc::is_protected_daemon("/usr/libexec/idroid-anisette") ||
+          !proc::is_protected_daemon("/usr/libexec/idroid-anisetted") ||
           !proc::is_protected_daemon("/usr/libexec/idroid-nacd")) {
         printf("is_protected_daemon(idroid bridges): FAILED\n");
         failures++;
       }
+      vision_guest = true;
+      if (!proc::is_protected_daemon("/System/Library/CoreServices/SurfBoard.app/SurfBoard") ||
+          !proc::is_protected_daemon("/usr/libexec/wakeboardd") ||
+          !proc::is_resume_warm_shell("/System/Library/CoreServices/SurfBoard.app/SurfBoard")) {
+        printf("visionOS shell protection: FAILED\n");
+        return 1;
+      }
+      vision_guest = false;
       if (!proc::is_resume_warm_shell("/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
           !proc::is_resume_warm_shell("/System/Library/CoreServices/Carousel.app/Carousel") ||
           !proc::is_resume_warm_shell("/Applications/PineBoard.app/PineBoard") ||
@@ -821,9 +1188,19 @@ int main() {
         const auto fg_iep = proc::idle_exit_policy(120 * kSec, 0, 120, false);
         // Background >= 15 s with > 65 procs: 30 s clean window, budget 3.
         const auto bg_iep = proc::idle_exit_policy(120 * kSec, 20 * kSec, 90, false);
+        // Low-RAM (<= 6.5 GiB, e.g. 6 GB phone with 5.33 GiB MemTotal): shorter boot grace (60 s),
+        // tighter foreground/background thresholds, and higher budget (4) while 8 GB+ keeps defaults.
+        const auto low_boot = proc::idle_exit_policy(55 * kSec, 0, 120, false, 5585000);
+        const auto low_fg = proc::idle_exit_policy(65 * kSec, 0, 70, false, 5585000);
+        const auto low_bg = proc::idle_exit_policy(65 * kSec, 20 * kSec, 55, false, 5585000);
+        const auto hi_fg = proc::idle_exit_policy(120 * kSec, 0, 120, false, 7800000);
         if (mac_iep.budget != 0 || boot_iep.budget != 0 || lean_iep.budget != 0 ||
             fg_iep.budget != 2 || fg_iep.min_idle_ns != 120 * kSec ||
-            bg_iep.budget != 3 || bg_iep.min_idle_ns != 30 * kSec) {
+            bg_iep.budget != 3 || bg_iep.min_idle_ns != 30 * kSec ||
+            low_boot.budget != 0 ||
+            low_fg.budget != 4 || low_fg.min_idle_ns != 45 * kSec ||
+            low_bg.budget != 4 || low_bg.min_idle_ns != 20 * kSec ||
+            hi_fg.budget != 2 || hi_fg.min_idle_ns != 120 * kSec) {
           printf("idle_exit_policy: FAILED\n");
           failures++;
         }
@@ -1089,12 +1466,17 @@ int main() {
       const proc::ShedLevels& levels;
       int want;
     } busy_cases[] = {
-        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 2},
-        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 2},
-        {akd, 5, tiny, -1},  {akd, 4, tiny, 2},   {daemon, 4, small, -1},
-        {webkit, 8, small, 1}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
+        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 3},
+        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 3},
+        {akd, 5, tiny, -1},  {akd, 4, tiny, 3},   {daemon, 4, small, -1},
+        {webkit, 8, small, 2}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
         {"/usr/libexec/securityd", 1, small, -1},
     };
+    if (!(proc::shed_tier(daemon, 2, small, false) < proc::shed_tier(webkit, 2, small, false) &&
+          proc::shed_tier(webkit, 2, small, false) < proc::shed_tier(akd, 2, small, true))) {
+      printf("shed_tier(critical order: idle daemon < webkit < busy daemon): FAILED\n");
+      failures++;
+    }
     for (const auto& c : busy_cases) {
       int got = proc::shed_tier(c.path, c.pct, c.levels, true);
       if (got != c.want) {
@@ -1662,6 +2044,73 @@ int main() {
 
   // 8. idroid::Lock preserves host errno across uncontended and contended/interrupted waits.
   test_kernel_lock_errno(failures);
+
+  // 9. proc::panel_visible / set_panel_visible / wait_panel_visible futex wakeups.
+  {
+    fflush(stdout);
+    pid_t pv = fork();
+    if (pv == 0) {
+      shm::reset_after_fork();
+      proc::init_first(1);
+      uint32_t gen0 = 0;
+      if (!proc::panel_visible(&gen0) || gen0 != 1u) _exit(1);
+
+      // Duplicate visible=true is a no-op (no generation bump).
+      proc::set_panel_visible(true);
+      uint32_t gen_dup = 0;
+      if (!proc::panel_visible(&gen_dup) || gen_dup != gen0) _exit(2);
+
+      // Blocked waiter must wake promptly (< 500 ms against 2000 ms timeout) on hide.
+      auto elapsed_ms = [](const timespec& a, const timespec& b) {
+        return (b.tv_sec - a.tv_sec) * 1000LL + (b.tv_nsec - a.tv_nsec) / 1000000LL;
+      };
+      std::atomic<bool> ready{false};
+      bool got_vis = true;
+      uint32_t got_gen = 0;
+      bool wait_ok = false;
+      long long hide_ms = 0;
+      std::thread w1([&] {
+        ready.store(true, std::memory_order_release);
+        timespec t0{}, t1{};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        wait_ok = proc::wait_panel_visible(gen0, 2000, &got_vis, &got_gen);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        hide_ms = elapsed_ms(t0, t1);
+      });
+      while (!ready.load(std::memory_order_acquire)) usleep(1000);
+      usleep(30000);
+      proc::set_panel_visible(false);
+      w1.join();
+      if (!wait_ok || got_vis || got_gen != gen0 + 1 || hide_ms >= 500) _exit(3);
+
+      // Blocked waiter must wake promptly (< 500 ms against 2000 ms timeout) on show.
+      ready.store(false, std::memory_order_relaxed);
+      uint32_t gen2 = 0;
+      bool vis2 = false;
+      bool wait2_ok = false;
+      long long show_ms = 0;
+      std::thread w2([&] {
+        ready.store(true, std::memory_order_release);
+        timespec t0{}, t1{};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        wait2_ok = proc::wait_panel_visible(got_gen, 2000, &vis2, &gen2);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        show_ms = elapsed_ms(t0, t1);
+      });
+      while (!ready.load(std::memory_order_acquire)) usleep(1000);
+      usleep(30000);
+      proc::set_panel_visible(true);
+      w2.join();
+      if (!wait2_ok || !vis2 || gen2 != got_gen + 1 || show_ms >= 500) _exit(4);
+      _exit(0);
+    }
+    int pst = 0;
+    waitpid(pv, &pst, 0);
+    const bool pv_ok = WIFEXITED(pst) && WEXITSTATUS(pst) == 0;
+    printf("panel_visible futex wakeups: %s (code=%d)\n", pv_ok ? "ok" : "FAILED",
+           WIFEXITED(pst) ? WEXITSTATUS(pst) : -1);
+    if (!pv_ok) failures++;
+  }
 
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.y700;
+package dev.idroid.panel;
 
-import dev.idroid.y700.CountdownPair.Reading;
-import static dev.idroid.y700.CountdownPair.*;
+import dev.idroid.panel.CountdownPair.Reading;
+import static dev.idroid.panel.CountdownPair.*;
 
 public class CountdownPairTest {
     private static final Reading EMPTY_ROW = new Reading(EMPTY, 0, 0, 0, 0);

@@ -37,6 +37,8 @@ static ThreadHost* g_cur_thread = nullptr;
 ThreadHost* current_thread() { return g_cur_thread; }
 static thread_local bool ending;
 bool thread_ending() { return ending; }
+// signals.cpp's: no guest signal is pending for a thread here.
+bool guest_signal_has_pending(ThreadHost*) { return false; }
 
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
@@ -47,10 +49,12 @@ bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { return false; }
 }  // namespace shm
 
 namespace commpage {
+static std::atomic<uint64_t> g_test_suspend_ns{0};
 uint64_t absolute_time() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+  uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec) +
+                g_test_suspend_ns.load(std::memory_order_acquire);
   return ns * kTimebaseDenom / kTimebaseNumer;
 }
 }  // namespace commpage
@@ -1343,6 +1347,141 @@ void test_lazy_eventfd_and_persistent_epoll() {
   close(kq_fd);
 }
 
+void test_machport_readd_resamples_enabled() {
+  ipc::mock_reset();
+  auto kr = kqueue_create();
+  check(!kr.err && kr.v0 > 0, "mp-readd: kqueue_create");
+  int kq_fd = static_cast<int>(kr.v0);
+  Event64 ev{};
+
+  // Enabled EVFILT_MACHPORT re-added with EV_ADD (without EV_ENABLE) re-samples readiness.
+  Event64 add_en{85, EVFILT_MACHPORT, EV_ADD | EV_CLEAR, 0, 0, 0x85, {}};
+  check(kevent64_call(kq_fd, &add_en, 1, &ev, 1, 0) == 0, "mp-readd: initial empty attach");
+  ipc::mock_set_msgs(85, 1);
+  check(kevent64_call(kq_fd, &add_en, 1, &ev, 1, 0) == 1 && ev.ident == 85 && ev.udata == 0x85,
+        "mp-readd: EV_ADD on enabled machport re-samples queued message");
+  Event64 del_en{85, EVFILT_MACHPORT, EV_DELETE, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &del_en, 1, nullptr, 0, 0) == 0, "mp-readd: delete port 85");
+
+  // Disabled EVFILT_MACHPORT touched with EV_ADD (without EV_ENABLE) stays disabled until EV_ENABLE.
+  ipc::mock_set_msgs(86, 1);
+  Event64 add_dis{86, EVFILT_MACHPORT, EV_ADD | EV_DISABLE, 0, 0, 0x86, {}};
+  check(kevent64_call(kq_fd, &add_dis, 1, &ev, 1, 0) == 0, "mp-readd: disabled attach stays quiet");
+  Event64 touch_only{86, EVFILT_MACHPORT, EV_ADD, 0, 0, 0x8600, {}};
+  check(kevent64_call(kq_fd, &touch_only, 1, &ev, 1, 0) == 0,
+        "mp-readd: EV_ADD without EV_ENABLE keeps disabled machport disabled");
+  Event64 enable{86, EVFILT_MACHPORT, EV_ENABLE, 0, 0, 0x8600, {}};
+  check(kevent64_call(kq_fd, &enable, 1, &ev, 1, 0) == 1 && ev.ident == 86 && ev.udata == 0x8600,
+        "mp-readd: EV_ENABLE delivers queued message");
+
+  fd_closed(kq_fd);
+  close(kq_fd);
+}
+
+// An exec keeps the port names, so the old image's hooks have to be taken off its ports.
+void test_exec_clears_machport_hooks() {
+  ipc::mock_reset();
+  auto hooked = [](uint32_t port) {
+    std::lock_guard<std::mutex> g(ipc::g_ipc_mu);
+    return ipc::g_ports[port].hook != nullptr;
+  };
+  for (int image = 0; image < 3; ++image) {
+    auto kr = kqueue_create();
+    check(!kr.err && kr.v0 > 0, "exec-hooks: kqueue_create");
+    int kq_fd = static_cast<int>(kr.v0);
+    Event64 add[2] = {{87, EVFILT_MACHPORT, EV_ADD | EV_CLEAR, 0, 0, 0x87, {}},
+                      {88, EVFILT_MACHPORT, EV_ADD | EV_DISABLE, 0, 0, 0x88, {}}};
+    Event64 ev{};
+    check(kevent64_call(kq_fd, add, 2, &ev, 1, 0) == 0, "exec-hooks: watch two empty ports");
+    check(hooked(87) && hooked(88), "exec-hooks: both ports hooked");
+    ipc::mock_enqueue(87);
+    check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 87 && ev.udata == 0x87,
+          "exec-hooks: this image's watch hears of a message");
+    ipc::mock_set_msgs(87, 0);
+    reset_after_exec();
+    check(!hooked(87) && !hooked(88), "exec-hooks: exec clears enabled and disabled hooks");
+  }
+}
+
+void test_timerfd_relocation_and_partial_suspend() {
+  trap::Sys kr = kqueue_create();
+  check(!kr.err, "timerfd-ops: kqueue_create");
+  int kq_fd = static_cast<int>(kr.v0);
+
+  // 1. Arm a long (> 1 s) timer so timer_main lazily creates g_timer_fd & g_timer_wake_fd
+  // and enters poll() on CLOCK_BOOTTIME.
+  Event64 long_t{601, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 30000, 0, {}};
+  check(kevent64_call(kq_fd, &long_t, 1, nullptr, 0, 0) == 0, "timerfd-ops: arm 30 s timer");
+  int old_tfd = -1, old_efd = -1;
+  for (int i = 0; i < 100; ++i) {
+    {
+      KevHold h;
+      old_tfd = g_timer_fd;
+      old_efd = g_timer_wake_fd.load(std::memory_order_acquire);
+    }
+    if (old_tfd >= kEdgeFdMin && old_efd >= kEdgeFdMin &&
+        g_timer_in_poll.load(std::memory_order_acquire))
+      break;
+    usleep(5000);
+  }
+  check(old_tfd >= kEdgeFdMin && old_efd >= kEdgeFdMin,
+        "timerfd-ops: lazy CLOCK_BOOTTIME descriptors allocated above kEdgeFdMin");
+
+  // 2. Guest replaces both timer descriptors via dup2 while the 30 s timer is active in poll().
+  int pipe_fds[2] = {-1, -1};
+  check(pipe(pipe_fds) == 0, "timerfd-ops: create pipe for dup2");
+  check(fd_closed(old_efd) == 0 && dup2(pipe_fds[0], old_efd) == old_efd,
+        "timerfd-ops: guest replaces g_timer_wake_fd via dup2");
+  check(fd_closed(old_tfd) == 0 && dup2(pipe_fds[1], old_tfd) == old_tfd,
+        "timerfd-ops: guest replaces g_timer_fd via dup2");
+  int new_tfd = -1, new_efd = -1;
+  {
+    KevHold h;
+    new_tfd = g_timer_fd;
+    new_efd = g_timer_wake_fd.load(std::memory_order_acquire);
+  }
+  check(new_tfd >= kEdgeFdMin && new_tfd != old_tfd &&
+            new_efd >= kEdgeFdMin && new_efd != old_efd,
+        "timerfd-ops: both timer descriptors relocated to fresh high slots");
+
+  // Arm a short timer after relocation: timer_main must still wake promptly.
+  Event64 short_t{602, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 30, 0, {}};
+  Event64 ev{};
+  check(kevent64_call(kq_fd, &short_t, 1, &ev, 1, 500) == 1 && ev.ident == 602,
+        "timerfd-ops: short timer still wakes timer_main after descriptor replacement");
+
+  Event64 del_long{601, EVFILT_TIMER, EV_DELETE, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &del_long, 1, nullptr, 0, 0) == 0, "timerfd-ops: delete 30 s timer");
+  close(old_efd);
+  close(old_tfd);
+  close(pipe_fds[0]);
+  close(pipe_fds[1]);
+
+  // 3. Partial suspend during a short (<= 1 s) futex sleep after timerfd is initialized:
+  // Arm a 900 ms timer, let timer_main enter futex wait, simulate an 800 ms suspend jump in
+  // commpage::absolute_time(), then arm a 150 ms timer (later absolute deadline, earlier
+  // monotonic wake). The 900 ms timer (now 100 ms left) must wake promptly rather than waiting
+  // ~900 ms on stale monotonic futex timeout.
+  Event64 t900{603, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 900, 0, {}};
+  check(kevent64_call(kq_fd, &t900, 1, nullptr, 0, 0) == 0, "timerfd-ops: arm 900 ms timer");
+  usleep(30000);  // let timer_main enter 900 ms futex sleep
+  commpage::g_test_suspend_ns.fetch_add(800000000ull, std::memory_order_acq_rel);
+  Event64 t150{604, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 150, 0, {}};
+  struct timespec s0{}, s1{};
+  clock_gettime(CLOCK_MONOTONIC, &s0);
+  int got = kevent64_call(kq_fd, &t150, 1, &ev, 1, 500);
+  clock_gettime(CLOCK_MONOTONIC, &s1);
+  const long elapsed_ms = (s1.tv_sec - s0.tv_sec) * 1000L + (s1.tv_nsec - s0.tv_nsec) / 1000000L;
+  check(got == 1 && ev.ident == 603 && elapsed_ms < 350,
+        "timerfd-ops: partial suspend during short futex sleep wakes promptly on new timer");
+  Event64 del150{604, EVFILT_TIMER, EV_DELETE, 0, 0, 0, {}};
+  kevent64_call(kq_fd, &del150, 1, nullptr, 0, 0);
+  commpage::g_test_suspend_ns.store(0, std::memory_order_release);
+
+  fd_closed(kq_fd);
+  close(kq_fd);
+}
+
 }  // namespace
 }  // namespace kevent
 }  // namespace idroid
@@ -1360,6 +1499,9 @@ int main() {
   idroid::kevent::test_kevent_id_and_workloop_collect_pin();
   idroid::kevent::test_timer_overflow_saturation();
   idroid::kevent::test_lazy_eventfd_and_persistent_epoll();
+  idroid::kevent::test_machport_readd_resamples_enabled();
+  idroid::kevent::test_exec_clears_machport_hooks();
+  idroid::kevent::test_timerfd_relocation_and_partial_suspend();
   if (idroid::kevent::g_failures) return 1;
   puts("keventactivetest: all ok");
   return 0;

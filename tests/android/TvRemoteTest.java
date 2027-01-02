@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.y700;
+package dev.idroid.panel;
 
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -386,12 +386,28 @@ public final class TvRemoteTest {
         check(keys.size(), 4);
         check(keys.get(3).key, 0x70050);
         checkBool(keys.get(3).down, false);
+        // Device removal emits only one release when multiple keys on the same device share a usage.
+        keys.clear();
+        phys.onKey(3, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.ACTION_DOWN, 0, true, keySink);
+        phys.onKey(3, KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_DOWN, 0, true, keySink);
+        check(keys.size(), 1);
+        phys.releaseDevice(3, keySink);
+        check(keys.size(), 2);
+        check(keys.get(1).key, TvRemote.SELECT);
+        checkBool(keys.get(1).down, false);
         // Disconnect clears tracking without emitting releases.
         keys.clear();
         phys.onKey(1, KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.ACTION_DOWN, 0, true, keySink);
         phys.clear();
         phys.releaseAll(keySink);
         check(keys.size(), 1);
+
+        // Select uses Consumer Menu Pick (0x0C/0x41) rather than Keyboard Return (0x07/0x28)
+        // so tapping a focused key on tvOS text-input screens types it instead of submitting.
+        check(TvRemote.SELECT, 0xc0041);
+        check(TvRemote.key(KeyEvent.KEYCODE_DPAD_CENTER), 0xc0041);
+        check(TvRemote.key(KeyEvent.KEYCODE_ENTER), 0xc0041);
+        check(TvRemote.key(KeyEvent.KEYCODE_NUMPAD_ENTER), 0xc0041);
 
         // Hardware D-pad and keyboard keys remain discrete HID keys.
         check(TvRemote.key(KeyEvent.KEYCODE_DPAD_RIGHT), 0x7004f);

@@ -30,7 +30,7 @@
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
 // core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU, completion-handoff, staged-copy,
+// `gpu-service`, `display-link`, `display-panvk`), then frame-critical vGPU, completion-handoff, staged-copy,
 // display-reader, and GPU driver event threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`,
 // `reims-vgpu.rt-h`, `rvg-queue-*`, `rvg-lane-*`, `rvg-helper`, `rvg-surfaces-*`, `rvg-views-*`,
 // `rvg-into-pages-`, `reims-vgpu.page`, `ImageReader-*`, `mali-event-hand`), then the host's own
@@ -162,7 +162,8 @@ class FrameHint {
   static ThreadKind classify_comm(const char* comm) {
     if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
     if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
-        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
+        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0 ||
+        strncmp(comm, "display-panvk", 13) == 0)
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker(comm, "rvg-queue", 9) ||
@@ -202,6 +203,7 @@ class FrameHint {
     for (int field = 3; field <= 15; ++field) {
       while (*p == ' ' || *p == '\t') ++p;
       if (!*p || *p == '\n' || *p == '\r') return false;
+      if (field == 3 && (*p == 'Z' || *p == 'X' || *p == 'x')) return false;
       if (field == 14 || field == 15) {
         if (*p < '0' || *p > '9') return false;
         errno = 0;
@@ -238,6 +240,26 @@ class FrameHint {
   // rejects TIDs recycled into another process).
   static bool proc_thread_alive(int32_t tid) {
     return tid > 0 && syscall(SYS_tgkill, getpid(), static_cast<pid_t>(tid), 0) == 0;
+  }
+
+  // Any thread's name, by its id alone; reads /proc/<tid>/stat via parse_proc_stat so unreaped
+  // zombie/dead guest processes ('Z'/'X'/'x') — whose /proc/<tid>/comm still succeeds until
+  // wait4() runs — are rejected and pruned before PowerHintSession setThreads rejects them.
+  static bool any_thread_comm(int32_t tid, char (&comm)[64]) {
+    if (tid <= 0) return false;
+    char path[48];
+    snprintf(path, sizeof path, "/proc/%d/stat", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[512];
+    const ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    std::string parsed;
+    if (!parse_proc_stat(buf, &parsed, nullptr)) return false;
+    snprintf(comm, sizeof comm, "%s", parsed.c_str());
+    return true;
   }
 
   // The hint service's functions, this process's threads and clock, and what each of those
@@ -290,6 +312,60 @@ class FrameHint {
     pending_.swap(threads);
   }
 
+  // Closes active ADPF sessions when the Android app has no visible surface so the
+  // PowerHAL does not retain foreground uclamp/frequency targets while backgrounded.
+  // Registered guest threads stay remembered so sessions rebuild on the next visible frame.
+  void set_showing(bool showing) {
+    std::lock_guard<std::mutex> hold(lock_);
+    showing_ = showing;
+    if (showing) return;
+    if (session_) {
+      if (seams_.close) seams_.close(session_);
+      session_ = nullptr;
+    }
+    if (guest_session_) {
+      if (seams_.close) seams_.close(guest_session_);
+      guest_session_ = nullptr;
+    }
+    tids_.clear();
+    all_.clear();
+    guest_tids_.clear();
+    guest_asked_.clear();
+    target_ns_ = 0;
+    guest_target_ns_ = 0;
+    threads_at_ = -1;
+    guests_at_ = -1;
+    pending_at_ = -1;
+    snapshot_requested_at_ = -1;
+    last_report_at_ = -1;
+    sparse_since_ = -1;
+    idle_boost_spent_ = false;
+    idle_suppressed_ = false;
+    launch_floor_until_ = 0;
+    launch_tid_ = 0;
+    guests_changed_ = !guests_.empty();
+  }
+
+  // True when the periodic ADPF thread snapshot is overdue and no fresh scan is queued or
+  // already requested within the refresh interval. Preserves suppression during sustained
+  // cheap sparse (e.g. 10 Hz or 1 Hz idle Home Screen) updates until active, busy, or resumed work.
+  bool needs_snapshot(int64_t actual_ns) {
+    std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
+    if (!hold || unsupported_ || !showing_) return false;
+    const int64_t now = seams_.now();
+    if (threads_at_ < 0 || now - threads_at_ < kThreadRefreshNs) return false;
+    if (pending_at_ > threads_at_ && now - pending_at_ <= 500000000) return false;
+    if (snapshot_requested_at_ >= 0 && now - snapshot_requested_at_ < kThreadRefreshNs) return false;
+    const int64_t gap = last_report_at_ < 0 ? 0 : now - last_report_at_;
+    const bool busy = gap > 0 && busy_frame(gap, actual_ns);
+    const bool first_idle_resume = gap > kIdleGapNs && !idle_boost_spent_;
+    const bool active_or_resumed =
+        gap > 0 && (active_interval(gap) || first_idle_resume || busy);
+    if ((sparse_since_ >= 0 || idle_boost_spent_) && !active_or_resumed) return false;
+    snapshot_requested_at_ = now;
+    return true;
+  }
+
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
   // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
   // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
@@ -297,7 +373,7 @@ class FrameHint {
   void report(int64_t actual_ns, int64_t period_ns, bool drawn = true, bool placement_scans = false) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
-    if (unsupported_ || !load()) return;
+    if (unsupported_ || !showing_ || !load()) return;
     const int64_t now = seams_.now();
     const int64_t effective_target = (period_ns * 3) / 4;
     // Record the panel-derived target before session creation so APerformanceHint_createSession
@@ -343,18 +419,35 @@ class FrameHint {
         seams_.update_target(guest_session_, effective_target) == 0)
       guest_target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
-    // The Home Screen can keep sending small updates at 10 Hz. No single gap
-    // reaches the idle threshold there. Request headroom once when the cadence
-    // picks up, never for the idle updates themselves. A slow frame that spent
-    // most of the interval drawing is still work, so it breaks the idle run.
+    // The Home Screen can keep sending small updates at 10 Hz (below kIdleGapNs) or 0.2-2 Hz
+    // (above kIdleGapNs, e.g. Clock icon second hand or status bar updates). Give the first
+    // frame after an idle gap one headroom boost in case an interaction just started, but
+    // suppress repeated boosts across sustained slow cheap ticks until active or busy work
+    // actually resumes.
     const int64_t gap = last_report_at_ < 0 ? 0 : now - last_report_at_;
     const bool active = active_interval(gap);
-    const bool resume = gap > kIdleGapNs ||
-        (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
-    if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns))
+    const bool busy = gap > 0 && busy_frame(gap, actual_ns);
+    const bool idle_gap = gap > kIdleGapNs;
+    const bool resume =
+        (idle_gap && (!idle_boost_spent_ || busy)) ||
+        (active && (idle_suppressed_ || (sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs)));
+    if (active || busy) {
       sparse_since_ = -1;
-    else if (sparse_since_ < 0)
+      idle_boost_spent_ = false;
+      idle_suppressed_ = false;
+    } else if (idle_gap) {
+      if (!idle_boost_spent_) {
+        idle_boost_spent_ = true;
+        idle_suppressed_ = false;
+        sparse_since_ = now;
+      } else {
+        idle_suppressed_ = true;
+      }
+    } else if (gap <= 0) {
+      sparse_since_ = -1;
+    } else if (sparse_since_ < 0) {
       sparse_since_ = last_report_at_;
+    }
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
     auto send = [&](void* session, int64_t duration) {
@@ -522,17 +615,6 @@ class FrameHint {
       return false;
     }
     return true;
-  }
-
-  // Any thread's name, by its id alone.
-  static bool any_thread_comm(int32_t tid, char (&comm)[64]) {
-    char path[48];
-    snprintf(path, sizeof path, "/proc/%d/comm", tid);
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    const ssize_t n = read(fd, comm, sizeof comm - 1);
-    close(fd);
-    return n > 0;
   }
 
   // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
@@ -959,9 +1041,11 @@ class FrameHint {
     }
   }
 
-  // Whether a guest thread name matches SpringBoard (with or without /proc's trailing newline).
+  // Whether a guest thread name matches SpringBoard or tvOS's PineBoard (with or without
+  // /proc's trailing newline).
   static bool is_shell_guest(const std::string& comm) {
-    return comm == "SpringBoard" || comm == "SpringBoard\n";
+    return comm == "SpringBoard" || comm == "SpringBoard\n" ||
+           comm == "PineBoard" || comm == "PineBoard\n";
   }
 
   // The order the guest's session takes iOS's threads in where it takes fewer than all: the
@@ -1155,9 +1239,13 @@ class FrameHint {
   int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
+  int64_t snapshot_requested_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
+  bool showing_ = true;
+  bool idle_boost_spent_ = false;
+  bool idle_suppressed_ = false;
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;

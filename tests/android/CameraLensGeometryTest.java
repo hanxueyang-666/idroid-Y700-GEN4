@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.y700;
+package dev.idroid.panel;
 
 public final class CameraLensGeometryTest {
     private static void approx(double got, double want, double tol, String what) {

@@ -4,7 +4,7 @@ package android.content;
 
 import android.content.res.Configuration;
 import android.content.res.Resources;
-import dev.idroid.y700.R;
+import dev.idroid.panel.R;
 
 import java.io.File;
 
