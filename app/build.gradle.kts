@@ -28,7 +28,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.idroid.panel"
+        applicationId = "dev.idroid.y700"
         minSdk = 26
         targetSdk = 37
         versionName = version.getProperty("name", "0.0-unknown")

@@ -39,15 +39,6 @@ internal class AboutPage(a: SettingsActivity) : SettingsPage(a) {
     override fun settle() = Update.offer(a)
 
     override fun sections(): List<Section> = listOf(
-        Section(listOf(update())),
-        Section(
-            listOf(SwitchItem(text(R.string.settings_beta), UpdateCheck.beta(a), "test pre release 测试版 预览版") {
-                UpdateCheck.setBeta(a, it)
-                if (it) Update.check(a) else Update.forget()  // what turning it on is for
-                a.changed()
-            }),
-            footer = text(R.string.settings_beta_note),
-        ),
         Section(
             listOf(
                 web(R.string.about_site, UpdateCheck.SITE, "website 官网"),
@@ -55,7 +46,7 @@ internal class AboutPage(a: SettingsActivity) : SettingsPage(a) {
                 web(R.string.about_releases, UpdateCheck.SOURCE + "/releases", "versions download 发布 下载"),
                 link(R.string.settings_licenses, keywords = "open source gpl 开源") { a.open(Pages.LICENSES) },
             ),
-            footer = text(R.string.about_firmware) + "\n\n" + text(R.string.about_trademark),
+            footer = text(R.string.about_fork_note) + "\n\n" + text(R.string.about_firmware) + "\n\n" + text(R.string.about_trademark),
         ),
         Section(
             listOf(RowItem(
@@ -96,10 +87,14 @@ internal class AboutPage(a: SettingsActivity) : SettingsPage(a) {
     ) {
         // In the shape that the launcher gives it.
         AndroidView({ ImageView(it).apply { setImageDrawable(a.applicationInfo.loadIcon(a.packageManager)) } }, Modifier.size(84.dp))
-        Text("iDroid", Modifier.padding(top = 8.dp), Type.title)
+        Text("Y700 Panel", Modifier.padding(top = 8.dp), Type.title)
         Text(
             a.getString(R.string.settings_version, UpdateCheck.currentVersion(a)), style = Type.subhead,
             color = LocalPalette.current.secondary, align = TextAlign.Center,
+        )
+        Text(
+            text(R.string.about_fork_note), Modifier.padding(top = 6.dp, start = 16.dp, end = 16.dp),
+            style = Type.footnote, color = LocalPalette.current.secondary, align = TextAlign.Center,
         )
     }
 }

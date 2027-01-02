@@ -1,0 +1,279 @@
+From 83faa6a7b4f653ba6262b69b9380ec607f1dccc5 Mon Sep 17 00:00:00 2001
+From: patch-check <patch-check@local>
+Date: Sat, 2 Jan 2027 21:48:18 +0800
+Subject: [PATCH] Runtime: fallback to OPAQUE_FD for Android Shared pool
+ exports
+
+Qualcomm Adreno 830 system drivers (e.g. V@800.72 on Snapdragon 8 Elite) expose VK_KHR_external_memory_fd (OPAQUE_FD) without exposing VK_EXT_external_memory_dma_buf (DMA_BUF_EXT) or VK_EXT_external_memory_host. Preserve upstream DMA_BUF_EXT coherent export and /dev/dma_heap/system import paths, then fall back to ExportHandle::OpaqueFd (with optional VkMemoryDedicatedAllocateInfo when DEDICATED_ONLY is reported or required) gated behind the same startup vkMapMemory + mmap(MAP_SHARED) bidirectional atomic GPU coherence probe. Advance RUNTIME_VERSION from 2753 to 2754.
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+---
+ crates/metal2vulkan-runtime/src/export.rs | 99 +++++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/memory.rs | 42 +++++++---
+ crates/metal2vulkan/src/cache/mod.rs      |  2 +-
+ 3 files changed, 123 insertions(+), 20 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index 44da5d2..1fff9d5 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -104,6 +104,10 @@ pub(crate) enum SharedDmaBuf {
+     /// Allocated by Vulkan with `VkExportMemoryAllocateInfo(DMA_BUF_EXT)` and exported via
+     /// `vkGetMemoryFdKHR` (always `HOST_COHERENT`).
+     Export(u32),
++    /// Allocated by Vulkan with `VkExportMemoryAllocateInfo(OPAQUE_FD)` and exported via
++    /// `vkGetMemoryFdKHR` (fallback for Qualcomm Adreno system drivers without `DMA_BUF_EXT`,
++    /// always `HOST_COHERENT` and verified by the same bidirectional GPU coherence probe).
++    OpaqueFdExport { memory_type: u32, dedicated: bool },
+     /// Allocated from `/dev/dma_heap/system` and imported via
+     /// `VkImportMemoryFdInfoKHR(DMA_BUF_EXT)` on aarch64 Android drivers that support
+     /// non-dedicated `DMA_BUF_EXT` import and pass the bidirectional GPU visibility probe
+@@ -116,9 +120,24 @@ impl SharedDmaBuf {
+     /// The Vulkan memory type index used for Shared `DMA_BUF` pool allocations.
+     pub(crate) fn memory_type(self) -> u32 {
+         match self {
+-            Self::Export(mt) | Self::DmaHeapImport(mt) => mt,
++            Self::Export(mt)
++            | Self::OpaqueFdExport { memory_type: mt, .. }
++            | Self::DmaHeapImport(mt) => mt,
+         }
+     }
++
++    /// The external memory handle type used to create/export this Shared pool allocation.
++    pub(crate) fn export_handle(self) -> ExportHandle {
++        match self {
++            Self::OpaqueFdExport { .. } => ExportHandle::OpaqueFd,
++            Self::Export(_) | Self::DmaHeapImport(_) => ExportHandle::DmaBuf,
++        }
++    }
++
++    /// Whether `VkMemoryDedicatedAllocateInfo` must be chained for this Shared pool allocation.
++    pub(crate) fn dedicated(self) -> bool {
++        matches!(self, Self::OpaqueFdExport { dedicated: true, .. })
++    }
+ }
+ 
+ /// What the device exports, read once as it is made.
+@@ -229,6 +248,8 @@ impl Exports {
+                             fds,
+                             &mem_props,
+                             shared_memory_type,
++                            ExportHandle::DmaBuf,
++                            false,
+                         )?
+                     }
+                     .map(SharedDmaBuf::Export)
+@@ -266,6 +287,56 @@ impl Exports {
+                     .map(SharedDmaBuf::DmaHeapImport);
+                 }
+             }
++            if found.is_none() && offered[0] {
++                let opaque_feats = dmabuf_features(ExportHandle::OpaqueFd);
++                if opaque_feats.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
++                    if let Some(fds) = fd.as_ref() {
++                        // SAFETY: live instance/physical/device; `queue` is exclusively owned at startup.
++                        let mem_props =
++                            unsafe { instance.get_physical_device_memory_properties(physical) };
++                        let dedicated_only =
++                            opaque_feats.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
++                        if !dedicated_only {
++                            if let Some(mt) = unsafe {
++                                probe_shared_dmabuf(
++                                    device,
++                                    queue,
++                                    queue_family,
++                                    fds,
++                                    &mem_props,
++                                    shared_memory_type,
++                                    ExportHandle::OpaqueFd,
++                                    false,
++                                )?
++                            } {
++                                found = Some(SharedDmaBuf::OpaqueFdExport {
++                                    memory_type: mt,
++                                    dedicated: false,
++                                });
++                            }
++                        }
++                        if found.is_none() {
++                            if let Some(mt) = unsafe {
++                                probe_shared_dmabuf(
++                                    device,
++                                    queue,
++                                    queue_family,
++                                    fds,
++                                    &mem_props,
++                                    shared_memory_type,
++                                    ExportHandle::OpaqueFd,
++                                    true,
++                                )?
++                            } {
++                                found = Some(SharedDmaBuf::OpaqueFdExport {
++                                    memory_type: mt,
++                                    dedicated: true,
++                                });
++                            }
++                        }
++                    }
++                }
++            }
+             #[cfg(not(target_arch = "aarch64"))]
+             let _ = non_coherent_atom;
+             found
+@@ -334,6 +405,7 @@ impl Exports {
+ /// fd whose `mmap()` is coherent with both `vkMapMemory` and GPU transfers without explicit cache
+ /// flushes or invalidations (rejecting cached-heap fallbacks on non-IO-coherent SoCs).
+ #[cfg(target_os = "android")]
++#[allow(clippy::too_many_arguments)]
+ unsafe fn probe_shared_dmabuf(
+     device: &ash::Device,
+     queue: vk::Queue,
+@@ -341,10 +413,12 @@ unsafe fn probe_shared_dmabuf(
+     fds: &ash::khr::external_memory_fd::Device,
+     mem_props: &vk::PhysicalDeviceMemoryProperties,
+     shared_memory_type: u32,
++    handle: ExportHandle,
++    dedicated: bool,
+ ) -> Result<Option<u32>, Error> {
+     const PROBE_LEN: u64 = 64 << 10;
+-    let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let handle_type = handle.vk();
++    let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+     let buf_info = vk::BufferCreateInfo::default()
+         .push_next(&mut ext_buf)
+         .size(PROBE_LEN)
+@@ -386,14 +460,17 @@ unsafe fn probe_shared_dmabuf(
+         unsafe { device.destroy_buffer(buffer, None) };
+         return Ok(None);
+     };
+-    let mut export_info = vk::ExportMemoryAllocateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let mut export_info = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
++    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+     let mut flags = memory::payload_flags();
+-    let alloc_info = vk::MemoryAllocateInfo::default()
++    let mut alloc_info = vk::MemoryAllocateInfo::default()
+         .allocation_size(req.size.max(PROBE_LEN))
+         .memory_type_index(mt)
+         .push_next(&mut export_info)
+         .push_next(&mut flags);
++    if dedicated {
++        alloc_info = alloc_info.push_next(&mut dedicated_info);
++    }
+     let Ok(memory) = (unsafe { device.allocate_memory(&alloc_info, None) }) else {
+         unsafe { device.destroy_buffer(buffer, None) };
+         return Ok(None);
+@@ -407,7 +484,7 @@ unsafe fn probe_shared_dmabuf(
+         {
+             let fd_info = vk::MemoryGetFdInfoKHR::default()
+                 .memory(memory)
+-                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++                .handle_type(handle_type);
+             if let Ok(fd) = unsafe { fds.get_memory_fd(&fd_info) } {
+                 let mapped = unsafe {
+                     libc::mmap(
+@@ -1095,6 +1172,14 @@ mod shared_dmabuf_tests {
+     #[test]
+     fn shared_dmabuf_reports_memory_type() {
+         assert_eq!(SharedDmaBuf::Export(1).memory_type(), 1);
++        assert_eq!(
++            SharedDmaBuf::OpaqueFdExport {
++                memory_type: 3,
++                dedicated: true,
++            }
++            .memory_type(),
++            3
++        );
+         assert_eq!(SharedDmaBuf::DmaHeapImport(2).memory_type(), 2);
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 710d079..689a60f 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -5431,17 +5431,28 @@ fn make_allocation(
+     };
+     let export_dmabuf_mt = shared_dmabuf.map(crate::export::SharedDmaBuf::memory_type);
+     let export_dmabuf = export_dmabuf_mt.is_some();
+-    let dmabuf_coherent = matches!(shared_dmabuf, Some(crate::export::SharedDmaBuf::Export(_)))
+-        || (matches!(shared_dmabuf, Some(crate::export::SharedDmaBuf::DmaHeapImport(_)))
+-            && core.coherence.is_none());
++    let export_handle = shared_dmabuf
++        .map_or(crate::ExportHandle::DmaBuf, crate::export::SharedDmaBuf::export_handle);
++    let export_handle_type = export_handle.vk();
++    let export_dedicated = shared_dmabuf.is_some_and(crate::export::SharedDmaBuf::dedicated);
++    let dmabuf_coherent = matches!(
++        shared_dmabuf,
++        Some(
++            crate::export::SharedDmaBuf::Export(_)
++                | crate::export::SharedDmaBuf::OpaqueFdExport { .. }
++        )
++    ) || (matches!(
++        shared_dmabuf,
++        Some(crate::export::SharedDmaBuf::DmaHeapImport(_))
++    ) && core.coherence.is_none());
+     let (create, allocate) = match core.capture_replay.is_ok() && !export_dmabuf {
+         true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
+         false => Default::default(),
+     };
+-    let mut external_buf = vk::ExternalMemoryBufferCreateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+-    let mut export_mem = vk::ExportMemoryAllocateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let mut external_buf =
++        vk::ExternalMemoryBufferCreateInfo::default().handle_types(export_handle_type);
++    let mut export_mem =
++        vk::ExportMemoryAllocateInfo::default().handle_types(export_handle_type);
+     let mut info = vk::BufferCreateInfo::default()
+         .flags(create)
+         .size(len)
+@@ -5470,9 +5481,19 @@ fn make_allocation(
+     if replay.is_some() {
+         allocate_info = allocate_info.push_next(&mut memory_at);
+     }
+-    if matches!(shared_dmabuf, Some(crate::export::SharedDmaBuf::Export(_))) {
++    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
++    if matches!(
++        shared_dmabuf,
++        Some(
++            crate::export::SharedDmaBuf::Export(_)
++                | crate::export::SharedDmaBuf::OpaqueFdExport { .. }
++        )
++    ) {
+         allocate_info = allocate_info.push_next(&mut export_mem);
+     }
++    if export_dedicated {
++        allocate_info = allocate_info.push_next(&mut dedicated_info);
++    }
+     let bits = requirements.memory_type_bits;
+     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+     let mut imported_dmabuf: Option<std::os::fd::OwnedFd> = None;
+@@ -5633,10 +5654,7 @@ fn make_allocation(
+             if let Some(fd) = already {
+                 allocation.dmabuf = Some(Arc::new(fd));
+             } else {
+-                match core
+-                    .exports
+-                    .handle(allocation.memory, crate::ExportHandle::DmaBuf)
+-                {
++                match core.exports.handle(allocation.memory, export_handle) {
+                     Ok(fd) => allocation.dmabuf = Some(Arc::new(fd)),
+                     Err(error) => {
+                         free_allocation(core, allocation);
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f3c5d0a..bbbeb9b 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2753;
++pub const RUNTIME_VERSION: u32 = 2754;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+-- 
+2.55.0.windows.3
+

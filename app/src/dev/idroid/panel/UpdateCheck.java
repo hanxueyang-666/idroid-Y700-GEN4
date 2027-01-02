@@ -84,25 +84,9 @@ final class UpdateCheck {
 
     private UpdateCheck() {}
 
-    /** At a start of the app (an activity's onCreate): a newer release the user has not put off is offered. */
+    /** Disabled in the independent Y700 fork so upstream releases never offer to overwrite it. */
     static void onLaunch(Activity a) {
-        showOn = new java.lang.ref.WeakReference<>(a);
-        if (launched) {
-            showPending();
-            return;
-        }
-        launched = true;
-        final Context app = a.getApplicationContext();
-        check(app, (newer, error) -> {
-            if (newer == null) return;
-            SharedPreferences p = prefs(app);
-            if (newer.version.equals(p.getString(SKIPPED, null))) return;
-            // "Later" puts off that version, and a beta build any beta build: there is a new one at every change.
-            boolean putOff = newer.beta || newer.version.equals(p.getString(LATER, null));
-            if (putOff && System.currentTimeMillis() < p.getLong(LATER_UNTIL, 0)) return;
-            pending = newer;
-            showPending();
-        });
+        // Independent fork (dev.idroid.y700): updates are built and installed via GitHub Actions.
     }
 
     private static void showPending() {

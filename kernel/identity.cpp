@@ -125,9 +125,10 @@ bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, 
     fclose(f);
   }
 
-  // Ordinary iPad boots have no display-mode marker: leave their cache untouched unless an
-  // override is active or an earlier override marker must be cleared.
-  if (!phone() && !model_overridden()) {
+  const bool pad_custom_panel = !phone() && (width != g_id.panel_width || height != g_id.panel_height);
+  // Ordinary stock iPad boots have no display-mode marker: leave their cache untouched unless an
+  // override (--device-model or custom --panel) is active or an earlier override marker must be cleared.
+  if (!phone() && !model_overridden() && !pad_custom_panel) {
     if (!had_marker) return false;
     if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
       unlink(marker.c_str());
@@ -136,12 +137,13 @@ bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, 
     return false;
   }
 
+  const unsigned scale = phone() ? display_scale() : 2u;
   char mode[96];
   if (!model_overridden()) {
-    snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, display_scale(),
+    snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, scale,
              dynamic_island ? " island" : "");
   } else {
-    snprintf(mode, sizeof mode, "%ux%u@%u%s|%s|v2\n", width, height, display_scale(),
+    snprintf(mode, sizeof mode, "%ux%u@%u%s|%s|v2\n", width, height, scale,
              dynamic_island ? " island" : "", get().machine);
   }
   if (!had_marker || strcmp(last, mode) != 0) {

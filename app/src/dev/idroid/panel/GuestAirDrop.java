@@ -46,7 +46,7 @@ final class GuestAirDrop {
     private static GuestAirDrop instance;
 
     private final Context context;
-    private final File dir;
+    private File dir;
     private final Handler handler;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FileObserver watch;
@@ -60,15 +60,22 @@ final class GuestAirDrop {
         handler = new Handler(t.getLooper());
     }
 
-    /** With every boot of the iPhone, and whenever the panel finds it running. */
+    /** With every boot of iOS/iPadOS, and whenever the panel finds it running. */
     static synchronized void start(Context c) {
+        Context app = c.getApplicationContext();
+        File targetDir = new File(Kernel.home(app),
+                "root/private/var/mobile/Library/Caches/dev.idroid.airdrop");
         if (instance == null) {
-            Context app = c.getApplicationContext();
-            instance = new GuestAirDrop(app, new File(Device.PHONE.home(app),
-                    "root/private/var/mobile/Library/Caches/dev.idroid.airdrop"));
+            instance = new GuestAirDrop(app, targetDir);
             instance.handler.post(() -> FirmwareInstall.deleteTree(instance.dir));  // what an earlier run left
         }
+        final File nextDir = targetDir;
         instance.handler.post(() -> {
+            if (!instance.dir.equals(nextDir)) {
+                instance.unwatch();
+                instance.dir = nextDir;
+                FirmwareInstall.deleteTree(instance.dir);
+            }
             instance.watch();
             writeStrings(instance.context, instance.dir);
         });

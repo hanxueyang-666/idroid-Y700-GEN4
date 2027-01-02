@@ -255,8 +255,18 @@ enum Device {
      * shows at first (SetupActivity.FIRST); on a slower phone the guide has the two iPhones change
      * places.
      */
+    /** Whether this Android device has a tablet-sized screen (smallest width >= 600 dp). */
+    static boolean isTablet(Context c) {
+        return c != null && c.getResources().getConfiguration().smallestScreenWidthDp >= 600;
+    }
+
     static Device[] listed() {
         return new Device[] {PHONE, PAD, MAC, WATCH, PHONE_18, TV, HOMEVIEW, VISION};
+    }
+
+    static Device[] listed(Context c) {
+        if (isTablet(c)) return new Device[] {PAD, MAC, PHONE, WATCH, PHONE_18, TV, HOMEVIEW, VISION};
+        return listed();
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
@@ -479,6 +489,16 @@ enum Device {
         }
     }
 
+    /** Resolved portrait display geometry for iPadOS based on PadDisplay preset and host panel. */
+    static PadDisplay padDisplay(Context c) {
+        return padDisplay(c, PadDisplay.Mode.current(c));
+    }
+
+    static PadDisplay padDisplay(Context c, PadDisplay.Mode mode) {
+        int[] dm = macLocalDisplayMetrics(c);
+        return PadDisplay.resolve(mode, dm[0], dm[1], dm[2]);
+    }
+
     /** Display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
         android.view.Display external = ExternalDisplay.pickBootDisplay(c);
@@ -540,14 +560,17 @@ enum Device {
     }
 
     static Device selected(Context c) {
-        Device d = PHONE;
+        Device d = null;
         try {
             String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
             for (Device x : values()) if (x.key().equals(name)) d = x;
         } catch (IOException e) {
-            // no choice made: the phone
+            // no choice made yet
         }
-        return d;
+        if (d != null) return d;
+        // On tablets with no prior iPhone root installed, default directly to iPadOS.
+        if (isTablet(c) && !PHONE.installed(c) && !PHONE_18.installed(c)) return PAD;
+        return PHONE;
     }
 
     /** Makes the app this device from now on; through Kernel.switchTo, which ends the one that runs. */

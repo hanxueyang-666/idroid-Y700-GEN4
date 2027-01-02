@@ -27,7 +27,7 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
 
     override fun sections(): List<Section> = buildList {
         val device = device
-        if (device.iphone()) phone(device)
+        if (device.ios()) phone(device)
         if (device == Device.MAC) {
             add(micSection(device))
             val ports = BootStats.formatLanListenPorts(Kernel.lanListenPorts(a))
@@ -57,12 +57,28 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
         add(permissions(device))
     }
 
-    private fun micSection(device: Device) = Section(listOf(
-        SwitchItem(text(R.string.mic_input), MicLink.enabled(a, device), "audio 录音 语音") {
+    private fun micSection(device: Device) = Section(buildList {
+        add(SwitchItem(text(R.string.mic_input), MicLink.enabled(a, device), "audio 录音 语音") {
             MicLink.toggle(a, it)
             a.changed()
-        },
-    ))
+        })
+        if (device.ios()) {
+            val gainLabels = listOf(
+                R.string.settings_mic_gain_stock,
+                R.string.settings_mic_gain_half,
+                R.string.settings_mic_gain_unity,
+                R.string.settings_mic_gain_2x,
+                R.string.settings_mic_gain_4x,
+            )
+            val currentGain = MicLink.gainMode(a)
+            add(dev.idroid.panel.ui.ChoiceItem(
+                text(R.string.settings_mic_gain), text(gainLabels[currentGain]),
+                { gainLabels.map { dev.idroid.panel.ui.Option(text(it)) } }, currentGain,
+                note = text(R.string.settings_mic_gain_detail),
+                keywords = "mic microphone gain volume boost 麦克风 增益 音量 录音",
+            ) { MicLink.setGainMode(a, it); a.changed() })
+        }
+    })
 
     private fun MutableList<Section>.phone(device: Device) {
         add(Section(
@@ -74,13 +90,29 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
             footer = text(R.string.settings_camera_detail),
         ))
         add(micSection(device))
+        val hwDecode = VideoDecoderLink.enabled(a, device)
+        add(Section(
+            listOf(SwitchItem(
+                text(R.string.settings_video_hw_decode), hwDecode,
+                "video hardware decode h264 hevc mediacodec 硬解 视频 解码",
+            ) { panel.edit().putBoolean(VideoDecoderLink.PREF, it).apply(); a.changed() }),
+            footer = text(R.string.settings_video_hw_decode_detail),
+        ))
+        val hostVolumeOnly = MainActivity.hostVolumeOnly(a)
+        add(Section(
+            listOf(SwitchItem(
+                text(R.string.settings_host_volume_only), hostVolumeOnly,
+                "volume bluetooth attenuation single stage 音量 蓝牙 双重衰减 单级",
+            ) { panel.edit().putBoolean(MainActivity.HOST_VOLUME_ONLY, it).apply(); MainActivity.refreshHostVolumeMode(); a.changed() }),
+            footer = text(if (hostVolumeOnly) R.string.settings_host_volume_only_on else R.string.settings_host_volume_only_off),
+        ))
         add(Section(
             listOf(switch(
                 R.string.settings_audio_effects, MainActivity.AUDIO_EFFECTS, keywords = "sound dolby equalizer 音效 均衡器",
             ) { BackgroundService.audioSettingsChanged() }),
             footer = text(R.string.settings_audio_effects_detail),
         ))
-        if (CellularLink.supported(a)) add(Section(
+        if (device.iphone() && CellularLink.supported(a)) add(Section(
             listOf(SwitchItem(
                 text(R.string.cellular_status), CellularLink.optedIn(a) && CellularLink.granted(a),
                 "cellular sim carrier phone 蜂窝 双卡 运营商",

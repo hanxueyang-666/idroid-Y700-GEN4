@@ -206,7 +206,7 @@ class SetupActivity : ScreenActivity() {
         val installing = DownloadService.installing()
         return Seen(
             device = device,
-            installed = Device.listed().filterTo(mutableSetOf()) { it.installed(c) },
+            installed = Device.listed(c).filterTo(mutableSetOf()) { it.installed(c) },
             hasFirmware = hasFirmware,
             running = running,
             cleaning = DownloadService.cleaning(),
@@ -339,7 +339,7 @@ class SetupActivity : ScreenActivity() {
         val chosen = switching ?: s.device
         val newer = Device.PHONE
         val older = Device.PHONE_18
-        val all = Device.listed().map {
+        val all = Device.listed(this).map {
             if (!olderFirst) it else if (it == newer) older else if (it == older) newer else it
         }
         val shown = if (allSystems || all.indexOf(chosen) >= FIRST) all else all.take(FIRST)

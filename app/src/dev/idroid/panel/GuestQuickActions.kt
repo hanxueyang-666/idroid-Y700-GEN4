@@ -167,6 +167,11 @@ internal class GuestQuickActions(private val activity: MainActivity, private val
 
         /** What leaves the system, beside its restart. */
         private fun more() = buildList {
+            if (activity.hasExternalDisplay()) {
+                val active = activity.isExternalDisplayActive()
+                add(button(R.drawable.nav_watch_pip, R.string.pad_external_display, active)
+                    .to(activity::toggleExternalDisplay))
+            }
             if (WatchActivity.available(activity)) {
                 add(button(R.drawable.nav_watch, R.string.companion_open).to {
                     activity.unpinIfPinned()
@@ -315,7 +320,7 @@ internal class GuestQuickActions(private val activity: MainActivity, private val
     }
 
     companion object {
-        const val ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS"
+        const val ACTION = "dev.idroid.y700.GUEST_QUICK_ACTIONS"
         private const val HOLD_MS = 1500L
         private const val READ_MS = 1500L
         /** Between the buttons of the last row, in dp. */

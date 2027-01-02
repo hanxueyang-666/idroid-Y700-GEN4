@@ -17,12 +17,44 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
 
     override fun sections(): List<Section> = when (device) {
         Device.PHONE, Device.PHONE_18 -> phone()
-        Device.PAD -> listOf(alone(
-            switch(R.string.settings_pad_zoom, PanelView.PAD_ZOOM, unset = true, keywords = "pinch 缩放 手势"),
-            if (panel.getBoolean(PanelView.PAD_ZOOM, true)) R.string.settings_pad_zoom_on else R.string.settings_pad_zoom_off,
-        ))
+        Device.PAD -> pad()
         Device.MAC -> mac()
         else -> emptyList()
+    }
+
+    private fun pad(): List<Section> {
+        val zoomDefault = PanelView.defaultPadZoom(a)
+        val zoomTakes = panel.getBoolean(PanelView.PAD_ZOOM, zoomDefault)
+        val capture = KeyboardCapture.enabled(a)
+        return listOf(
+            alone(
+                SwitchItem(text(R.string.settings_pad_zoom), zoomTakes, "pinch 缩放 手势") {
+                    panel.edit().putBoolean(PanelView.PAD_ZOOM, it).apply()
+                    a.changed()
+                },
+                if (zoomTakes) R.string.settings_pad_zoom_on else R.string.settings_pad_zoom_off,
+            ),
+            Section(
+                listOf(
+                    SwitchItem(text(R.string.settings_pad_capture_keys), capture, "shortcut command keyboard 快捷键 组合键 键盘") {
+                        KeyboardCapture.setEnabled(a, it)
+                        a.changed()
+                    },
+                    privilege(when (KeyboardCapture.status(a)) {
+                        KeyboardCapture.Status.ROOT -> HostPrivilege.Tier.DIRECT_ROOT
+                        KeyboardCapture.Status.SHIZUKU ->
+                            if (HostPrivilege.shizukuUid() == 0) HostPrivilege.Tier.SHIZUKU_ROOT
+                            else HostPrivilege.Tier.SHIZUKU_ADB
+                        else -> HostPrivilege.Tier.NONE
+                    }),
+                ),
+                footer = text(
+                    if (capture && !KeyboardCapture.ready(a)) R.string.settings_mac_capture_keys_needs_bridge
+                    else if (capture) R.string.settings_pad_capture_keys_on
+                    else R.string.settings_pad_capture_keys_off,
+                ),
+            ),
+        )
     }
 
     private fun alone(item: Item, footer: Int) = Section(listOf(item), footer = text(footer))

@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -575,7 +576,7 @@ void set_counter_rate() {
   constexpr double kPhoneRate = 24000000.0;
   const double rate = static_cast<double>(commpage::frequency());
   if (rate == kPhoneRate) return;
-  static const uint64_t kSecondsPerTick[] = {
+  static const uint64_t kPhoneSecondsPerTick[] = {
       0x19F1C62F0,  // AudioToolboxCore
       0x1B2551B70,  // AudioToolbox (the haptic server and its synthesizer)
       0x1C1260F88,  // AVFAudio
@@ -589,7 +590,7 @@ void set_counter_rate() {
       0x2833A3D10,  // GameControllerServer
       0x2C69B7320,  // libAudioDSPCore
   };
-  static const uint64_t kTicksPerSecond[] = {
+  static const uint64_t kPhoneTicksPerSecond[] = {
       0x19F1C5EF0,  // AudioToolboxCore
       0x1B2551A20,  // AudioToolbox
       0x1C1260F90,  // AVFAudio
@@ -601,13 +602,46 @@ void set_counter_rate() {
       0x22C231B98,  // VoiceProcessor
       0x2C0DB7CD8,  // caulk
   };
+  // iPad14,1 24B156 (dyld_shared_cache_arm64e UUID a9b5c49dec3a39079f126fb734da05a1)
+  static const uint64_t kPadSecondsPerTick[] = {
+      0x19F1C62F0,  // AudioToolboxCore
+      0x1B2551B70,  // AudioToolbox
+      0x1C1260F88,  // AVFAudio
+      0x206EEF170,  // libAudioDSP
+      0x20DB734B0,  // PHASE
+      0x2265294A8,  // libEmbeddedSystemAUs
+      0x22BCEE4B8,  // CoreAudio
+      0x22C0778F8,  // VoiceProcessor
+      0x22C14CEC0,  // CoreHaptics
+      0x24B982C90,  // CoreMIDI
+      0x267F20D10,  // GameControllerServer
+      0x2C5C62320,  // libAudioDSPCore
+  };
+  static const uint64_t kPadTicksPerSecond[] = {
+      0x19F1C5EF0,  // AudioToolboxCore
+      0x1B2551A20,  // AudioToolbox
+      0x1C1260F90,  // AVFAudio
+      0x206EEFDD0,  // libAudioDSP
+      0x2070822E8,  // AudioDSPGraph
+      0x20DB73500,  // PHASE
+      0x226528FE8,  // libEmbeddedSystemAUs
+      0x22BCEE2F8,  // CoreAudio
+      0x22C077B98,  // VoiceProcessor
+      0x2C0429CD8,  // caulk
+  };
   auto holds = [](uint64_t addr, double v) {
     return vm::range_in_guest(addr, sizeof v) && !vm::is_free(addr, sizeof v) &&
            memcmp(reinterpret_cast<void*>(addr), &v, sizeof v) == 0;
   };
+  const uint64_t* sec_per_tick = identity::phone() ? kPhoneSecondsPerTick : kPadSecondsPerTick;
+  const size_t sec_count =
+      identity::phone() ? std::size(kPhoneSecondsPerTick) : std::size(kPadSecondsPerTick);
+  const uint64_t* ticks_per_sec = identity::phone() ? kPhoneTicksPerSecond : kPadTicksPerSecond;
+  const size_t ticks_count =
+      identity::phone() ? std::size(kPhoneTicksPerSecond) : std::size(kPadTicksPerSecond);
   bool known = true;
-  for (uint64_t a : kSecondsPerTick) known = known && holds(a, 1 / kPhoneRate);
-  for (uint64_t a : kTicksPerSecond) known = known && holds(a, kPhoneRate);
+  for (size_t i = 0; i < sec_count; ++i) known = known && holds(sec_per_tick[i], 1 / kPhoneRate);
+  for (size_t i = 0; i < ticks_count; ++i) known = known && holds(ticks_per_sec[i], kPhoneRate);
   if (!known) {
     logf("ikernel: the cache's audio libraries are not the ones known: their clock stays at 24 MHz");
     return;
@@ -616,8 +650,8 @@ void set_counter_rate() {
     if (!vm::write_code(addr, &v, sizeof v))
       fatal("cache constant at %#llx: %s", (unsigned long long)addr, strerror(errno));
   };
-  for (uint64_t a : kSecondsPerTick) put(a, 1 / rate);
-  for (uint64_t a : kTicksPerSecond) put(a, rate);
+  for (size_t i = 0; i < sec_count; ++i) put(sec_per_tick[i], 1 / rate);
+  for (size_t i = 0; i < ticks_count; ++i) put(ticks_per_sec[i], rate);
 }
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
@@ -1310,7 +1344,7 @@ void map_shared_cache(const char* guest_dir) {
   if (identity::ios()) apply_cache_words(host, "idroid-always");
   g_cache_cpu_apps = needs_cpu_apps();
   if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
-  if (identity::phone()) set_counter_rate();
+  if (identity::ios()) set_counter_rate();
   std::vector<vm::Range> tsd_text;
   std::vector<TSDSites> cpu_reads;
   patch_shared_cache_fast_svc(tsd_text, cpu_reads);

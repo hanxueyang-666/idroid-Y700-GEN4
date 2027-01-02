@@ -76,10 +76,10 @@
 #include <stdio.h>
 #include <unistd.h>
 
-#define IDROID_DISPLAY_LINK_NAME "idroid-display"
+#define IDROID_DISPLAY_LINK_NAME "idroid-y700-display"
 // Only the concurrent companion uses a second endpoint. Standalone watchOS,
 // the shell and other guests continue to use the original display link.
-#define IDROID_COMPANION_DISPLAY_NAME "idroid-display-watch"
+#define IDROID_COMPANION_DISPLAY_NAME "idroid-y700-display-watch"
 #define IDROID_COMPANION_DISPLAY_ENV "IDROID_COMPANION_DISPLAY"
 
 // Qualify the abstract socket name with the process UID so Android multi-user

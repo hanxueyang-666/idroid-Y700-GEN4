@@ -157,7 +157,7 @@ final class Kernel {
         File firmware = new File(booted.home(c), "firmware");
         if (FirmwareInstall.cleanupPending(firmware))
             new Thread(() -> FirmwareInstall.finishCleanup(booted, firmware), "firmware cleanup").start();
-        if (Device.current(c) == Device.PHONE) GuestAirDrop.start(c);
+        if (Device.current(c).ios()) GuestAirDrop.start(c);
         if (process != null && process.isAlive()) {
             if (Device.current(c).wifiBridge()) WifiLink.start(c);
             return State.RUNNING;
@@ -172,7 +172,7 @@ final class Kernel {
         if (runsWithoutHandle(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
-            if ((current.iphone() || current == Device.MAC) && video == null)
+            if ((current.ios() || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
             // A recreated :watch process finds its guest still running: the clock relay
             // starts again only in a process that boots or reattaches, so restore it here
@@ -198,6 +198,15 @@ final class Kernel {
         BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra);
         if (!device.ios() && !device.tvos()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
+        if (!safe && decoders.isEmpty() && (device.ios() || device == Device.MAC)
+                && VideoDecoderLink.enabled(c, device)) {
+            decoders.add("--avc-decoder");
+            decoders.add("--hevc-decoder");
+            if (device == Device.MAC) {
+                decoders.add("--vp9-decoder");
+                decoders.add("--av1-decoder");
+            }
+        }
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
@@ -206,7 +215,7 @@ final class Kernel {
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
         java.util.List<String> program = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.run"));
-        if (device.iphone() && program.isEmpty() && panelEnabled(extra, panelSocket))
+        if (device.ios() && program.isEmpty() && panelEnabled(extra, panelSocket))
             boot.watchPhone(Setup.firstBoot(c));
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
@@ -249,13 +258,14 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = device != Device.VISION
-                && (!device.iphone() || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true));
+                && (!device.ios() || (!safe && panelPrefs.getBoolean(CameraLink.ENABLED, true)));
         // Keep --packages enabled on non-safe iOS/tvOS boots so first-time online bootstrap
         // installation (postinst /bin/sh scripts and in-session terminal spawns) works without
         // a reboot; all --packages paths are no-ops when no bootstrap root exists, and --tweaks
         // stays gated separately below on an installed bootstrap + explicit opt-in.
         boolean packages = !safe && (device.ios() || device == Device.TV);
         PhoneDisplay display = null, lighter = null;
+        PadDisplay padDisplay = null;
         boolean autoQuality = false;
         String macPanelSpec = null;
         if (device.iphone()) {
@@ -273,6 +283,8 @@ final class Kernel {
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
+        } else if (device == Device.PAD) {
+            if (!PhoneDisplay.panel(extra)) padDisplay = Device.padDisplay(c);
         } else if (device == Device.MAC) {
             // fwprep job (in GuestFiles.install) writes the macOS display override from
             // mac-panel, so record the effective geometry, including any valid --panel
@@ -290,7 +302,7 @@ final class Kernel {
         Runnable guestPrep = () -> {
             // A safe boot leaves the Lock Screen off, so recovery is never behind a
             // passcode the user may not be able to type.
-            boolean lockScreen = device.iphone() && !safe
+            boolean lockScreen = device.ios() && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
             if (device != Device.VISION)
                 GuestFiles.install(c, root, camera, packages, islandFill, lockScreen);
@@ -312,7 +324,7 @@ final class Kernel {
             prepThread.start();
             Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
-                graphics = Gpu.start(c, home, display, lighter, autoQuality, camera, macPanelSpec, awaitPrep);
+                graphics = Gpu.start(c, home, display, lighter, padDisplay, autoQuality, camera, macPanelSpec, awaitPrep);
             } finally {
                 awaitPrep.run();
             }
@@ -336,6 +348,10 @@ final class Kernel {
                 && DaemonClient.readLocalBootstrap(root) != null;
         if (packages && !extra.contains("--packages")) cmd.add("--packages");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
+        if (device == Device.PAD && padDisplay != null && !padDisplay.isStock()) {
+            cmd.add("--panel");
+            cmd.add(padDisplay.panelSpec());
+        }
         if (device == Device.MAC) {
             cmd.add("--panel");
             cmd.add(macPanelSpec);
@@ -414,6 +430,11 @@ final class Kernel {
             cmd.add("--serial");
             cmd.add(customSerial);
         }
+        String customDeviceModel = safe ? null : deviceModel(c);
+        if (device.ios() && device.latest() && customDeviceModel != null && !extra.contains("--device-model")) {
+            cmd.add("--device-model");
+            cmd.add(customDeviceModel);
+        }
         String repairKey = IconCache.REBUILD + device.key();
         boolean repair = IconCache.eligible(device.ios(), program, gpu, extra)
                 && panelPrefs.getBoolean(repairKey, false);
@@ -458,7 +479,7 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (device.iphone() || device == Device.MAC) {
+        if (device.ios() || device == Device.MAC) {
             video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC);
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
@@ -859,7 +880,7 @@ final class Kernel {
      */
     static synchronized void restartPhone(Context c) {
         Device d = Device.current(c);
-        if (!d.iphone() || !hasFirmware(c)) return;
+        if (!d.ios() || !hasFirmware(c)) return;
         switchTo(c, d);
         EndListener listener = onEnd;
         if (listener == null || !listener.asksFirst()) boot(c);
@@ -1381,6 +1402,49 @@ final class Kernel {
                 ? java.util.Collections.emptyList() : java.util.Arrays.asList("--gpu", "socket");
         return IconCache.eligible(Device.current(c).ios(), lines(new File(home, "ikernel.run")), gpu,
                 lines(new File(home, "ikernel.args")));
+    }
+
+    private static File deviceModelFile(Context c) {
+        return new File(home(c), "device-model");
+    }
+
+    /** Matches kernel/identity.cpp configure_device_model: (iPhone|iPad|iPod)<1..99>,<1..99>. */
+    static boolean isValidDeviceModel(String value) {
+        if (value == null) return false;
+        return value.matches("(iPhone|iPad|iPod)([1-9][0-9]?),([1-9][0-9]?)");
+    }
+
+    /** User-selected --device-model override for the current iOS/iPadOS system, or null for stock. */
+    static String deviceModel(Context c) {
+        if (!Device.current(c).ios()) return null;
+        java.util.List<String> saved = lines(deviceModelFile(c));
+        if (saved.isEmpty()) return null;
+        String m = saved.get(0).trim();
+        return isValidDeviceModel(m) ? m : null;
+    }
+
+    /** The hardware model identifier the guest OS will see on the next boot. */
+    static String effectiveDeviceModel(Context c) {
+        String m = deviceModel(c);
+        return m != null ? m : Device.current(c).model;
+    }
+
+    /**
+     * Saves (or resets, when blank or equal to the firmware's stock model) the --device-model
+     * override and clears MobileGestalt's on-disk cache so apps pick up the new model on reboot.
+     */
+    static void setDeviceModel(Context c, String value) throws IOException {
+        String trimmed = value == null ? "" : value.trim();
+        Device d = Device.current(c);
+        File home = home(c);
+        File f = new File(home, "device-model");
+        if (trimmed.isEmpty() || d.model.equals(trimmed)) {
+            if (f.exists() && !f.delete()) throw new IOException("cannot remove " + f.getName());
+        } else {
+            if (!isValidDeviceModel(trimmed)) throw new IllegalArgumentException("invalid device model");
+            writeLineAtomic(f, trimmed);
+        }
+        clearMobileGestaltCache(new File(home, "root"));
     }
 
     private static File serialFile(Context c) {

@@ -478,7 +478,7 @@ bool audio_server_allowed() {
 Sys open_microphone(int dflags, bool demand) {
   // Keep a reader on the demand pipe even when the panel loses focus. PCM is read-only.
   const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
-  if (!(identity::phone() || identity::mac()) || !audio_server_allowed() ||
+  if (!(identity::ios() || identity::mac()) || !audio_server_allowed() ||
       dflags != (mode | d::O_NONBLOCK_ | d::O_CLOEXEC_))
     return Sys::fail(d::EACCES_);
   char fifo[path::kMax];

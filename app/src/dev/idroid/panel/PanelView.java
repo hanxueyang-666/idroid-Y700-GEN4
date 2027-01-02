@@ -134,6 +134,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final ZoomButton zoomButton;  // iPad and HomeView
     private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
     static final String PAD_ZOOM = "pad_zoom_panel";  // panel prefs: two fingers zoom the view, not iPadOS
+
+    /** Tablets have full-size screens and pass two-finger pinches directly to iPadOS by default. */
+    static boolean defaultPadZoom(Context c) {
+        return !Device.isTablet(c);
+    }
     private boolean zoomTakes = true;  // main thread: two fingers are the view's, not the guest's
     private float zoom = 1f;           // guarded by lock
     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
@@ -315,7 +320,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final SharedPreferences padZoomPrefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener padZoomChanged = (prefs, key) -> {
         if (key == null || PAD_ZOOM.equals(key)) {
-            boolean takes = prefs.getBoolean(PAD_ZOOM, true);
+            boolean takes = prefs.getBoolean(PAD_ZOOM, defaultPadZoom(getContext()));
             // Apply on the main thread: zoomTakes is read and written there by the gesture.
             post(() -> applyZoomTakes(takes));
         }
@@ -451,6 +456,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 aspect = (float) geom[0] / geom[1];
             }
             defaultAspect = aspect;
+        } else if (device == Device.PAD) {
+            defaultAspect = Device.padDisplay(context).aspect();
         } else {
             defaultAspect = device.aspect;
         }
@@ -459,7 +466,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         zoomButton = device == Device.PAD || homeView ? new ZoomButton(context) : null;
         if (device.ios()) setPointerIcon(android.view.PointerIcon.getSystemIcon(context, android.view.PointerIcon.TYPE_NULL));
         if (padZoomPrefs != null)
-            zoomTakes = padZoomPrefs.getBoolean(PAD_ZOOM, true);
+            zoomTakes = padZoomPrefs.getBoolean(PAD_ZOOM, defaultPadZoom(context));
         if (zoomButton != null && !zoomTakes)
             zoomButton.setContentDescription(context.getString(R.string.pad_zoom_panel));
         getHolder().addCallback(this);
@@ -787,7 +794,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private void updateControls() {
         if (zoomButton != null) {
-            int visibility = !failed && showsIos() && !padDesktop() ? VISIBLE : INVISIBLE;
+            boolean show = !failed && showsIos() && !padDesktop() && (homeView || zoomTakes);
+            int visibility = show ? VISIBLE : INVISIBLE;
             if (zoomButton.getVisibility() != visibility) {
                 zoomButton.setVisibility(visibility);
                 // The SurfaceView left a hole across the whole window at startup.
@@ -1668,6 +1676,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (zoomButton != null) {
             zoomButton.setContentDescription(getContext().getString(zoomAction(takes)));
             zoomButton.invalidate();
+            updateControls();
         }
     }
 

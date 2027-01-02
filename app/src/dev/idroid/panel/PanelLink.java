@@ -386,6 +386,11 @@ final class PanelLink {
                 device == null ? 0 : device.getProductId(), flags, uuid, device == null ? null : device.getName()));
     }
 
+    synchronized void keyboardDevice(int slot, int vendor, int product, int flags, String uuid, String name) {
+        if (socket == null) return;
+        send(devicePacket(KEYBOARD, slot, vendor, product, flags, uuid, name));
+    }
+
     synchronized void screenKeyboard(int slot, String uuid) {
         // IDKB: present and left Shift. No Android device or indicator LEDs.
         send(devicePacket(KEYBOARD, slot, 0, 0, 1 | (1 << 9), uuid, "iDroid Keyboard"));

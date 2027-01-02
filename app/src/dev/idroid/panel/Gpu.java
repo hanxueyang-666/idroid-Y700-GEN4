@@ -35,7 +35,7 @@ final class Gpu {
     // Abstract socket names are shared with other boots, including hosts started by run-as.
     // Never reuse a name across launches, even when retrying the same device and driver.
     static String newSocket(boolean probe) {
-        return (probe ? "@dev.idroid.panel.gpu-probe." : "@dev.idroid.panel.gpu.") + UUID.randomUUID();
+        return (probe ? "@dev.idroid.y700.gpu-probe." : "@dev.idroid.y700.gpu.") + UUID.randomUUID();
     }
 
     /** The Metal bundle: the phone's, the watch's, and macOS's (Contents/MacOS layout). */
@@ -244,6 +244,12 @@ final class Gpu {
      */
     static Launch start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
             boolean autoQuality, boolean enableCamera, String macPanelSpec, Runnable beforeOptions) {
+        return start(c, home, display, lighter, null, autoQuality, enableCamera, macPanelSpec, beforeOptions);
+    }
+
+    static Launch start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
+            PadDisplay padDisplay, boolean autoQuality, boolean enableCamera, String macPanelSpec,
+            Runnable beforeOptions) {
         if (!supportsHost()) return Launch.NONE;
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -267,7 +273,7 @@ final class Gpu {
             List<Attempt> order = attempts(c, home, policy);
             log.delete();
             boolean prepDone = false;
-            if (beforeOptions != null && needsIdentityPanel(device, display)) {
+            if (beforeOptions != null && needsIdentityPanel(device, display, padDisplay)) {
                 beforeOptions.run();
                 prepDone = true;
             }
@@ -289,6 +295,8 @@ final class Gpu {
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
                 if (device == Device.MAC) {
                     Collections.addAll(cmd, "--mode", macHostMode(macPanelSpec, () -> Device.macPanelGeometry(c)));
+                } else if (device == Device.PAD && padDisplay != null) {
+                    Collections.addAll(cmd, "--mode", padDisplay.modeArg());
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {
@@ -322,7 +330,7 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES)
                         return new Launch(null, serviceOptions(home, socket, true,
-                                device.iphone() && enableCamera), drawn);
+                                device.ios() && enableCamera), drawn);
                     List<String> o = options(c, home, socket, device, a, enableCamera);
                     if (probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return new Launch(probe == Probe.APPS ? null : p, o, drawn);
@@ -341,7 +349,11 @@ final class Gpu {
     }
 
     static boolean needsIdentityPanel(Device device, PhoneDisplay display) {
-        return device != Device.MAC && device != Device.WATCH && display == null;
+        return needsIdentityPanel(device, display, null);
+    }
+
+    static boolean needsIdentityPanel(Device device, PhoneDisplay display, PadDisplay padDisplay) {
+        return device != Device.MAC && device != Device.WATCH && display == null && padDisplay == null;
     }
 
     private static boolean hasCameraProvider(File home) {
@@ -795,6 +807,8 @@ final class Gpu {
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
         if (WatchActivity.companion) b.environment().put("IDROID_COMPANION_DISPLAY", "1");
+        // Connect gpu-host directly to this app's display link without spawning libidroidrelay.so.
+        b.environment().put("IDROID_DISPLAY_DIRECT", "1");
         b.environment().put("HOME", dir.getPath());
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
@@ -970,6 +984,9 @@ final class Gpu {
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ144(R.string.settings_refresh_144, R.string.settings_refresh_144_detail, 144),
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120_detail, 120),
+        HZ90(R.string.settings_refresh_90, R.string.settings_refresh_90_detail, 90),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 

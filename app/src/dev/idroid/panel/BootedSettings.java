@@ -35,6 +35,14 @@ final class BootedSettings {
             now.put("camera", !panel.getBoolean(CameraLink.ENABLED, true) ? "off" : MicLink.enabled(c) ? "sound" : "silent");
             if (device.latest()) now.put("alarms", "" + panel.getBoolean(NativeAlarms.ENABLED, false));
             now.put("home_cores", "" + panel.getBoolean(Kernel.HOME_CORES, false));
+            now.put("hw_video_decode", "" + VideoDecoderLink.enabled(c, device));
+            if (device.latest()) now.put("device_model", String.valueOf(Kernel.deviceModel(c)));
+        } else if (device == Device.PAD) {
+            now.put("pad_display", PadDisplay.Mode.current(c).name());
+            now.put("lock", "" + panel.getBoolean(LockScreen.LOCK_PREF, false));
+            now.put("camera", !panel.getBoolean(CameraLink.ENABLED, true) ? "off" : MicLink.enabled(c) ? "sound" : "silent");
+            now.put("hw_video_decode", "" + VideoDecoderLink.enabled(c, device));
+            now.put("device_model", String.valueOf(Kernel.deviceModel(c)));
         } else if (device == Device.MAC) {
             now.put("orientation", Device.MacOrientation.current(c).name());
             now.put("resolution", Device.MacResolutionCap.current(c).name());

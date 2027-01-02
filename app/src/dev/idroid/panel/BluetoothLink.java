@@ -55,7 +55,7 @@ final class BluetoothLink {
 
     /** Whether the device's firmware takes the transport: ikernel has it for 27.2.1's bluetoothd (bluetooth::supported). */
     static boolean guest(Device device) {
-        return device.iphone() && device.latest();
+        return device.ios() && device.latest();
     }
 
     static boolean permitted(Context c) {

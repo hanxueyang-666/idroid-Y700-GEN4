@@ -20,9 +20,14 @@ import java.util.UUID;
  * connection changes and indicator requests come from the panel link's reader. */
 final class Keyboard {
     private static final int SLOTS = 8;
+    private static final String CAPTURED_UUID = uuid("idroid-captured-keyboard", 0);
+    private static final int CAPTURED_FLAGS = 0x3ff03;  // present, Globe, all modifiers
     private final PanelLink link;
     private Slot[] slots;
     private boolean online, focused;
+    private boolean capturedFallback;
+    private final SparseIntArray capturedHeld = new SparseIntArray();  // linuxCode -> slot
+    private final SparseIntArray capturedUsage = new SparseIntArray(); // linuxCode -> usage
     private int screenSlot = -1;
     private Runnable screenRemoved;
 
@@ -407,10 +412,14 @@ final class Keyboard {
             if (online && s != null) announce(i, s, false);
         }
         slots = next;
+        if (slots[SLOTS - 1] != null) capturedFallback = false;
     }
 
     synchronized void connected() {
         online = true;
+        capturedFallback = false;
+        capturedHeld.clear();
+        capturedUsage.clear();
         if (slots == null) return;  // no external keyboards on the watch or Mac
         // Clear boot identities that vanished before the panel connected.
         slots = devices(slots);
@@ -423,12 +432,53 @@ final class Keyboard {
 
     synchronized void disconnected() {
         online = false;
+        capturedFallback = false;
+        capturedHeld.clear();
+        capturedUsage.clear();
         closeScreenKeys();
         if (slots == null) return;
         for (Slot s : slots) if (s != null) {
             s.held.clear();
             s.requested = s.locks = -1;
             closeLights(s);
+        }
+    }
+
+    /** Delivers a Linux evdev key captured below Android's input reader (KeyboardCapture). */
+    synchronized void rawKey(int linuxCode, boolean down) {
+        if (!online) return;
+        int idx = capturedUsage.indexOfKey(linuxCode);
+        int key = idx >= 0 ? capturedUsage.valueAt(idx) : usage(0, linuxCode);
+        if (key == 0) return;
+        if (down) {
+            if (!focused || idx >= 0) return;
+            if (slots == null) devicesChanged();
+            int slot = -1;
+            if (slots != null) {
+                for (int i = 0; i < SLOTS; ++i) {
+                    if (slots[i] != null) { slot = i; break; }
+                }
+            }
+            if (slot < 0) {
+                slot = SLOTS - 1;
+                if (!capturedFallback) {
+                    link.keyboardDevice(slot, 0x05ac, 0x024f, CAPTURED_FLAGS, CAPTURED_UUID, "Captured Keyboard");
+                    capturedFallback = true;
+                }
+            }
+            capturedHeld.put(linuxCode, slot);
+            capturedUsage.put(linuxCode, key);
+            link.keyboardKey(android.os.SystemClock.uptimeMillis() * 1_000_000L,
+                    slot, key >>> 16, key & 0xffff, true);
+        } else {
+            if (idx < 0) return;
+            int slot = capturedHeld.get(linuxCode, -1);
+            capturedHeld.delete(linuxCode);
+            capturedUsage.delete(linuxCode);
+            if (slot >= 0) {
+                link.keyboardKey(android.os.SystemClock.uptimeMillis() * 1_000_000L,
+                        slot, key >>> 16, key & 0xffff, false);
+            }
         }
     }
 

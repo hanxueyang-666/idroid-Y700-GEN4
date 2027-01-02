@@ -24,9 +24,16 @@ import java.io.IOException;
 final class MicLink {
     private static final String KEY_PHONE = "guestMicrophone";
     private static final String KEY_MAC = "guestMicrophoneMac";
+    static final String GAIN_KEY = "guestMicGain";
+    static final int GAIN_STOCK = 0;     // /8 (-18 dB, upstream iPhone default)
+    static final int GAIN_HALF = 1;      // /2 (-6 dB)
+    static final int GAIN_UNITY = 2;     // 1x (0 dB, Y700 tablet default)
+    static final int GAIN_BOOST_2X = 3;  // 2x (+6 dB)
+    static final int GAIN_BOOST_4X = 4;  // 4x (+12 dB)
     static final int REQUEST = 396;
     private static final String PCM = "mic-pcm.fifo";
     private static final String DEMAND = "mic-demand.fifo";
+    private static volatile int cachedGain = -1;
     private final MainActivity panel;
     private final Device device;
     private final File home;  // the device's whose pipes this serves, whichever is chosen later
@@ -34,8 +41,37 @@ final class MicLink {
     private final Object gate = new Object();
     private FileDescriptor wakeWriter;  // guarded by gate
 
+    static int gainMode(Context c) {
+        int m = cachedGain;
+        if (m >= GAIN_STOCK && m <= GAIN_BOOST_4X) return m;
+        int saved = c.getSharedPreferences("panel", 0).getInt(GAIN_KEY, GAIN_UNITY);
+        if (saved < GAIN_STOCK || saved > GAIN_BOOST_4X) saved = GAIN_UNITY;
+        cachedGain = saved;
+        return saved;
+    }
+
+    static void setGainMode(Context c, int mode) {
+        if (mode < GAIN_STOCK || mode > GAIN_BOOST_4X) mode = GAIN_UNITY;
+        cachedGain = mode;
+        c.getSharedPreferences("panel", 0).edit().putInt(GAIN_KEY, mode).apply();
+    }
+
+    static int applyGain(int sample, int mode) {
+        int v;
+        switch (mode) {
+            case GAIN_STOCK:    v = sample / 8; break;
+            case GAIN_HALF:     v = sample / 2; break;
+            case GAIN_BOOST_2X: v = sample * 2; break;
+            case GAIN_BOOST_4X: v = sample * 4; break;
+            default:            v = sample;     break;
+        }
+        if (v > 32767) return 32767;
+        if (v < -32768) return -32768;
+        return v;
+    }
+
     static boolean supported(Device d) {
-        return d.iphone() || d == Device.MAC;
+        return d.ios() || d == Device.MAC;
     }
 
     private static String key(Device d) {
@@ -290,7 +326,9 @@ final class MicLink {
                     fade = 0;
                     int min = AudioRecord.getMinBufferSize(48000, AudioFormat.CHANNEL_IN_MONO,
                             AudioFormat.ENCODING_PCM_16BIT);
-                    recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 48000,
+                    // AudioSource.MIC uses normal hardware preamp calibration without forcing
+                    // Bluetooth A2DP headphones down to narrowband SCO call mode.
+                    recorder = new AudioRecord(MediaRecorder.AudioSource.MIC, 48000,
                             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 7680));
                     if (worker != Thread.currentThread() || !enabled(panel, this.device)) return;
                     nextCheck = SystemClock.elapsedRealtime() + 100;
@@ -315,9 +353,9 @@ final class MicLink {
                 }
                 // 首批有效数据与 10 ms 静音一起写入，避免设备预热时提前耗尽缓冲。
                 // 前 48 帧淡入。前半段始终留空，后半段只写本次采集到的帧。
-                // iOS digital microphone input passes through audiomxd gain processing; reserve headroom there.
+                int mode = gainMode(panel);
                 for (int i = 0; i < n; i++) {
-                    int v = isMac ? samples[i] : samples[i] / 8;
+                    int v = isMac ? samples[i] : applyGain(samples[i], mode);
                     if (fade + i < 48) v = v * (fade + i) / 48;
                     int offset = lead + 4 * i;
                     data[offset] = data[offset + 2] = (byte)v;

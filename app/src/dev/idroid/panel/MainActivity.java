@@ -25,7 +25,7 @@ import dev.idroid.panel.ui.Floating;
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
 public class MainActivity extends Activity {
-    static final String ACTION_MAC_RESTARTED = "dev.idroid.panel.MAC_RESTARTED";
+    static final String ACTION_MAC_RESTARTED = "dev.idroid.y700.MAC_RESTARTED";
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 500;
 
@@ -250,9 +250,10 @@ public class MainActivity extends Activity {
     private android.widget.FrameLayout macRoot;
     private int lastDensityDpi;
     private MacControls macControls;
-    private KeyboardCapture keyCapture;  // macOS: the whole keyboard while in front
+    private KeyboardCapture keyCapture;  // macOS/iPadOS: the whole keyboard while in front
     private TvControls tvControls;
     private ExternalDisplay external;
+    private boolean externalAvailable, externalActive;
     private final ReturnKey returnKey = new ReturnKey();
     private final java.lang.ref.WeakReference<MainActivity> self = new java.lang.ref.WeakReference<>(this);
     private static java.lang.ref.WeakReference<MainActivity> visible;
@@ -397,8 +398,58 @@ public class MainActivity extends Activity {
         return controls;
     }
 
+    boolean hasExternalDisplay() {
+        return external != null && externalAvailable;
+    }
+
+    boolean isExternalDisplayActive() {
+        return external != null && externalActive;
+    }
+
+    void toggleExternalDisplay() {
+        if (external != null) external.toggle();
+    }
+
+    /** iPadOS external display (USB-C DP/HDMI) and privileged physical keyboard capture. */
+    private void setupPadExternalAndCapture() {
+        external = new ExternalDisplay(this, panel, new ExternalDisplay.Host() {
+            @Override
+            public void onExternalDisplayChanged(boolean available, boolean active, String label) {
+                externalAvailable = available;
+                externalActive = active;
+                syncDisplayRefreshRate();
+            }
+
+            @Override
+            public boolean onKey(KeyEvent event) {
+                return MainActivity.this.dispatchKeyEvent(event);
+            }
+
+            @Override
+            public boolean onPointer(android.view.MotionEvent event, int width, int height, boolean touch) {
+                if (event.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(event)) return true;
+                if (!touch) return panel.onGenericMotionEvent(event) || gamepad.motion(event);
+                return panel.onTouchEvent(event);
+            }
+
+            @Override
+            public void onBack() {
+                backUnseen();
+            }
+
+            @Override
+            public void onFocus(boolean focused) {
+                inputFocus(resumed && panelHasFocus());
+                if (!panelHasFocus() && panel != null) panel.cancelTouches();
+            }
+        });
+        keyCapture = new KeyboardCapture(this, (code, down) -> {
+            if (link != null) link.keyboard.rawKey(code, down);
+        });
+    }
+
     private void syncGuestDisplay() {
-        if (tv && external != null) external.onActivityDisplayChanged();
+        if ((tv || (ios && !phone)) && external != null) external.onActivityDisplayChanged();
         if (!mac) return;
         int displayId = ExternalDisplay.activityDisplayId(this);
         ExternalDisplay.setLaunchDisplayId(displayId);
@@ -548,6 +599,7 @@ public class MainActivity extends Activity {
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
         phone = device.iphone();
+        ios = device.ios();
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncGuestDisplay();
@@ -569,7 +621,7 @@ public class MainActivity extends Activity {
                     () -> { if (panel != null) panel.resyncOrientation(); });
         }
         panel = new PanelView(this);
-        if (phone) getSharedPreferences("panel", MODE_PRIVATE)
+        if (ios) getSharedPreferences("panel", MODE_PRIVATE)
                 .registerOnSharedPreferenceChangeListener(lockPrefChanged);
         if (orientationLock != null) {
             panel.onOrientationResynced(orientationLock::onOrientationSettled);
@@ -610,6 +662,7 @@ public class MainActivity extends Activity {
             if (device == Device.PAD || device == Device.HOMEVIEW) content = panel.withZoomButton();
             else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
             if (tv) content = withTvControls(panel, content);
+            if (device == Device.PAD) setupPadExternalAndCapture();
         }
         root.addView(content, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
@@ -630,7 +683,7 @@ public class MainActivity extends Activity {
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         if (!watch && !vision) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
-        if (device.iphone()) {
+        if (device.ios()) {
             quickActions = new GuestQuickActions(this, panel);
             bootHelp = new BootHelp(this);
         }
@@ -978,6 +1031,7 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
                 if (watch) { usage = 0; break; }  // the Digital Crown, below
+                if (ios && hostVolumeOnly(this)) return super.dispatchKeyEvent(e);
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKeys.handle(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP,
                             e.getAction() == KeyEvent.ACTION_DOWN, e.isCanceled(), !mac);
@@ -989,7 +1043,10 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_MEDIA_PAUSE: usage = PanelLink.USAGE_PAUSE; break;
             case KeyEvent.KEYCODE_MEDIA_NEXT: usage = PanelLink.USAGE_NEXT; break;
             case KeyEvent.KEYCODE_MEDIA_PREVIOUS: usage = PanelLink.USAGE_PREVIOUS; break;
-            case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+                if (ios && hostVolumeOnly(this)) return super.dispatchKeyEvent(e);
+                usage = PanelLink.USAGE_MUTE;
+                break;
             default: return super.dispatchKeyEvent(e);
         }
         // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
@@ -1284,8 +1341,39 @@ public class MainActivity extends Activity {
     static final String PIP = "picture-in-picture";
     /** Opt-in: normal AudioTrack path so system audio effects (Dolby, spatial) apply. */
     static final String AUDIO_EFFECTS = "audio-effects";
+    /** Keep iOS/iPadOS internal output at full-scale 1.0 and let Android control real volume. */
+    static final String HOST_VOLUME_ONLY = "host-volume-only";
+
+    static boolean hostVolumeOnly(android.content.Context c) {
+        return c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(HOST_VOLUME_ONLY, true);
+    }
+
+    static void refreshHostVolumeMode() {
+        MainActivity a = visible == null ? null : visible.get();
+        if (a != null) a.runOnUiThread(a::syncHostVolumeMode);
+    }
+
+    private void syncHostVolumeMode() {
+        if (!ios || isFinishing() || isDestroyed()) return;
+        VolumeLink l = volume;
+        if (l == null) return;
+        if (hostVolumeOnly(this)) {
+            guestVolume = 1.0f;
+            sentVolume = 1.0f;
+            saveSentVolume(1.0f);
+            l.set(1.0f);
+        } else {
+            float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+            guestVolume = v;
+            sentVolume = v;
+            saveSentVolume(v);
+            l.set(v);
+        }
+    }
+
     private boolean resumed;
     private boolean phone;
+    private boolean ios;
     /**
      * The panel is being entered: this activity is new, it was stopped, or Android's screen
      * went off. The next resume wakes iOS to its Lock Screen where Settings asks for it;
@@ -1331,7 +1419,7 @@ public class MainActivity extends Activity {
 
     /** Settings asks for iOS's own Lock Screen on leaving and returning. */
     private boolean lockScreen() {
-        return phone && getSharedPreferences("panel", MODE_PRIVATE)
+        return ios && getSharedPreferences("panel", MODE_PRIVATE)
                 .getBoolean(LockScreen.LOCK_PREF, false);
     }
 
@@ -1341,7 +1429,7 @@ public class MainActivity extends Activity {
      * follows is already marked, so nothing needs to listen in the background.
      */
     private void registerLockReceiver() {
-        if (!phone || !started || lockReceiverRegistered) return;
+        if (!ios || !started || lockReceiverRegistered) return;
         if (!lockScreen()) return;
         android.content.IntentFilter lock = new android.content.IntentFilter();
         lock.addAction(android.content.Intent.ACTION_SCREEN_OFF);
@@ -1843,7 +1931,7 @@ public class MainActivity extends Activity {
         else registerReceiver(ringerMode, ringer);
         registerOplusStylusReceiver();
         if (external != null) external.start();
-        if (Device.current(this).iphone()) motionLink = MotionLink.start(this);
+        if (Device.current(this).ios()) motionLink = MotionLink.start(this);
         Device cur = Device.current(this);
         if (cur.ios() || cur == Device.MAC) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
         CellularLink.start(this);  // the same for the phone's SIM cards, where the user turned that on
@@ -1959,7 +2047,8 @@ public class MainActivity extends Activity {
             boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
             // Not before the answer to whose volume is newer: until then the phone's step is
             // not the one iOS is to get.
-            if (linkDecided && volumeAtHide < 0 && !landing
+            if ((!ios || !hostVolumeOnly(MainActivity.this))
+                    && linkDecided && volumeAtHide < 0 && !landing
                     && VolumeSync.hasChanged(v, sentVolume, maxVolume)) {
                 sentVolume = v;
                 saveSentVolume(v);
@@ -2031,6 +2120,17 @@ public class MainActivity extends Activity {
      */
     private void decideReturn() {
         muteReplay = false;  // per connection: a flag left from the last one is not this one's
+        if (ios && hostVolumeOnly(this)) {
+            volumeAtHide = -1;
+            muteReplay = true;
+            guestVolume = 1.0f;
+            sentVolume = 1.0f;
+            saveSentVolume(1.0f);
+            VolumeLink l = volume;
+            if (l != null) l.set(1.0f);
+            linkDecided = true;
+            return;
+        }
         int step = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
         int atHide = volumeAtHide;
         volumeAtHide = -1;  // the question is answered once, for this link
@@ -2065,6 +2165,21 @@ public class MainActivity extends Activity {
      * iOS HUD shows (the keys are iOS's, and its HUD is the one that appears).
      */
     private void onGuestVolume(float v, boolean replay) {
+        if (ios && hostVolumeOnly(this)) {
+            if (replay && muteReplay) {
+                muteReplay = false;
+                return;
+            }
+            muteReplay = false;
+            guestVolume = v;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (v < 0.98f && now - guestAt >= 1000) {
+                guestAt = now;
+                VolumeLink l = volume;
+                if (l != null) l.set(1.0f);
+            }
+            return;
+        }
         if (replay) {
             if (muteReplay) {
                 muteReplay = false;  // the level from before the answer: the phone's is newer
@@ -2083,7 +2198,7 @@ public class MainActivity extends Activity {
 
     /** Apply a guest volume change to Android's current media stream. */
     private void applyGuestVolume() {
-        if (!linkDecided) return;  // nothing is to be applied before this link's answer
+        if (!linkDecided || (ios && hostVolumeOnly(this))) return;  // nothing is to be applied before this link's answer
         float v = guestVolume;
         if (v < 0) return;
         int step = VolumeSync.toStep(v, maxVolume);
@@ -2241,7 +2356,7 @@ public class MainActivity extends Activity {
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);
         if (panel != null) panel.cancelGuestLock();
         if (linkRetiring) stopLink();
-        if (phone) getSharedPreferences("panel", MODE_PRIVATE)
+        if (ios) getSharedPreferences("panel", MODE_PRIVATE)
                 .unregisterOnSharedPreferenceChangeListener(lockPrefChanged);
         unregisterLockReceiver();
         if (visible == self) visible = null;

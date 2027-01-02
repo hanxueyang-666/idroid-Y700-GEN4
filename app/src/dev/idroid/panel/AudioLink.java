@@ -234,7 +234,8 @@ final class AudioLink {
 
     /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */
     private boolean systemAudioEffects() {
-        return app != null && Device.current(app).iphone()
+        Device current = app == null ? null : Device.current(app);
+        return current != null && (current.ios() || current == Device.MAC)
                 && app.getSharedPreferences("panel", 0)
                 .getBoolean(MainActivity.AUDIO_EFFECTS, false);
     }

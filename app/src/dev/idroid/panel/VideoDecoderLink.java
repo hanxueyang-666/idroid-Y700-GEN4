@@ -34,9 +34,16 @@ import java.util.HashSet;
 
 /** Hardware video sessions on an app-private socket. */
 final class VideoDecoderLink implements Closeable {
+    static final String PREF = "hw_video_decode";
     private static final String TAG = "iDroidVideo";
     private static final int EOS = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
     private static final int PAUSE_MS = 5 * 60 * 1000;
+
+    /** Default on for iPadOS (Y700 Gen 4 hardware decode); opt-in on iPhone/macOS. */
+    static boolean enabled(android.content.Context c, Device device) {
+        return c.getSharedPreferences("panel", android.content.Context.MODE_PRIVATE)
+                .getBoolean(PREF, device == Device.PAD);
+    }
     private final File path;
     private final boolean mac;
     private final int available;

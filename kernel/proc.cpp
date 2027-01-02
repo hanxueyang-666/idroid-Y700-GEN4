@@ -819,7 +819,7 @@ int guest_env(const char* gpath, const char** out) {
   // live buffer dimensions need app-specific adjustments.
   const auto executable = std::string_view(gpath);
   const bool stock_camera = executable.ends_with("/Camera.app/Camera");
-  if (identity::phone() && (stock_camera || executable.ends_with("/Magnifier.app/Magnifier"))) {
+  if (identity::ios() && (stock_camera || executable.ends_with("/Magnifier.app/Magnifier"))) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char identifier[64], host[path::kMax];
@@ -830,7 +830,7 @@ int guest_env(const char* gpath, const char** out) {
   }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
-  if (identity::phone() &&
+  if (identity::ios() &&
       std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
@@ -841,7 +841,7 @@ int guest_env(const char* gpath, const char** out) {
   // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
   // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m). It is made
   // for iOS 27's window, and the app takes nothing from an older iOS.
-  if (identity::phone() && !identity::older() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
+  if (identity::ios() && !identity::older() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
@@ -858,7 +858,7 @@ int guest_env(const char* gpath, const char** out) {
   if (vm::guest_hi() < (uint64_t{1} << 43))
     out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
   // Leave explicit developer overrides alone, including those used for tracing.
-  if (identity::phone() && panel::motion_client(gpath)) {
+  if (identity::ios() && panel::motion_client(gpath)) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
@@ -4936,7 +4936,7 @@ bool sandboxed(int32_t pid) {
   // to lsd here makes it refuse the mapping (-54), so even granted clients have no
   // effective registration. Model the store access for this pair only. locationd
   // still sees its own profile and decides each client's location authorization.
-  if (p && identity::phone() && !strcmp(self().path, "/usr/libexec/lsd") &&
+  if (p && identity::ios() && !strcmp(self().path, "/usr/libexec/lsd") &&
       !strcmp(p->path, "/usr/libexec/locationd"))
     return false;
   return p && p->sandboxed;

@@ -59,9 +59,32 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
         val device = device
         add(appearance())
         if (device.iphone()) phone()
+        else if (device == Device.PAD) pad()
         add(brightness(device))
         if (device == Device.MAC) add(mac())
         graphics(device)
+    }
+
+    private fun MutableList<Section>.pad() {
+        val current = PadDisplay.Mode.current(a)
+        val modes = PadDisplay.Mode.entries
+        add(Section(
+            header = text(R.string.pad_display),
+            items = listOf(
+                ChoiceItem(
+                    text(R.string.pad_display), text(current.label),
+                    { modes.map { Option(text(it.label), text(it.detail)) } }, current.ordinal,
+                    keywords = "ipad pad display resolution 16:10 3k fullscreen full screen 分辨率 平板 满屏 3K",
+                ) { modes[it].save(a); a.changed() },
+            ),
+        ))
+        add(Section(
+            footer = text(R.string.settings_lock_screen_detail),
+            items = listOf(SwitchItem(
+                text(R.string.settings_lock_screen), panel.getBoolean(LockScreen.LOCK_PREF, false),
+                "lock screen cover sheet passcode wake sleep side button 锁屏 锁定 密码 唤醒 鎖定畫面 密碼",
+            ) { panel.edit().putBoolean(LockScreen.LOCK_PREF, it).apply(); a.changed() }),
+        ))
     }
 
     private fun appearance() = Section(
